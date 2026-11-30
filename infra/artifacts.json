@@ -34,8 +34,8 @@
     },
     {
       "name": "papareo_transcribe",
-      "source": "git:cyborg-garden/papareo-transcribe#v0.5.0:hermes-plugin",
-      "commit": "e2244bcadafc66f22b66d91ef249e51dd7008098",
+      "source": "git:cyborg-garden/papareo-transcribe#v0.6.0:hermes-plugin",
+      "commit": "85bdd3232b0483d639a401a6c8971a49a77b8453",
       "enabled": true,
       "tier": "pack",
       "pack": "papareo-transcription"
@@ -88,8 +88,8 @@
     },
     {
       "name": "papareo-transcribe",
-      "source": "git:cyborg-garden/papareo-transcribe#v0.5.0:hermes-skill",
-      "commit": "e2244bcadafc66f22b66d91ef249e51dd7008098",
+      "source": "git:cyborg-garden/papareo-transcribe#v0.6.0:hermes-skill",
+      "commit": "85bdd3232b0483d639a401a6c8971a49a77b8453",
       "tier": "pack",
       "pack": "papareo-transcription"
     }
