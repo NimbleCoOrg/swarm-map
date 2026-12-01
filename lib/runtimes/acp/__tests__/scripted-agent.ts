@@ -8,13 +8,16 @@
 // Script: { agentInfo?, loadSession?, steps: Step[] }. With loadSession it can open a session again. On each `session/prompt` it plays
 // every step in order, then ends the turn with `end_turn`.
 //   { "update": {...} }                         sends a session/update
-//   { "ask": { toolCall, options? } }           sends session/request_permission, waits, logs the answer
+//   { "ask": { toolCall, options?, then?, bare? } }  sends session/request_permission, waits, logs the answer.
+//                                               `then` is a session/update sent just after the request, before its answer.
+//                                               A shell call is reported first, with the request's own input, as OpenCode
+//                                               reports one: unless `then` is given, or `bare` is true
 //   { "call": { method, params } }              sends any other request to the client, waits, logs the answer
 //   { "say": "text" }                           sends an agent_message_chunk
 //   { "late": {...} }                           sends a session/update after the turn has ended
 import { appendFileSync, readFileSync } from 'node:fs'
 
-interface Step { late?: Record<string, unknown>; update?: Record<string, unknown>; ask?: { toolCall: Record<string, unknown>; options?: unknown[] }; call?: { method: string; params: unknown }; say?: string }
+interface Step { late?: Record<string, unknown>; update?: Record<string, unknown>; ask?: { toolCall: Record<string, unknown>; options?: unknown[]; then?: Record<string, unknown>; bare?: boolean }; call?: { method: string; params: unknown }; say?: string }
 const script = JSON.parse(readFileSync(process.argv[2], 'utf8')) as { turns?: Step[][]; agentInfo?: { name: string; version: string }; steps: Step[]; log: string; loadSession?: boolean }
 
 const ONCE_ALWAYS_REJECT = [
@@ -41,7 +44,15 @@ async function play(): Promise<void> {
   for (const step of script.turns?.[turnNo++] ?? script.steps) {
     if (step.update) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: step.update } })
     if (step.say !== undefined) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: step.say } } } })
-    if (step.ask) log({ ask: step.ask.toolCall.toolCallId, got: await request('session/request_permission', { sessionId, toolCall: step.ask.toolCall, options: step.ask.options ?? ONCE_ALWAYS_REJECT }) })
+    if (step.ask) {
+      const { toolCall } = step.ask
+      if (toolCall.kind === 'execute' && !step.ask.then && step.ask.bare !== true) {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, status: 'in_progress', kind: 'execute', rawInput: toolCall.rawInput } } })
+      }
+      const answer = request('session/request_permission', { sessionId, toolCall: step.ask.toolCall, options: step.ask.options ?? ONCE_ALWAYS_REJECT })
+      if (step.ask.then) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: step.ask.then } })
+      log({ ask: step.ask.toolCall.toolCallId, got: await answer })
+    }
     if (step.call) log({ call: step.call.method, got: await request(step.call.method, step.call.params) })
   }
 }

@@ -118,9 +118,16 @@ field on the Rules tab. Letta Code keeps one memory for the whole agent, so it h
 only. The launcher's parser refuses a second channel for it, so a save that names one is refused,
 and the door holds the same rule (`mem.one-scope`).
 
-OpenCode keeps no memory of its own, so it can be given several channels, as Pi can. Tools are
-built for Pi only: for a Letta Code or OpenCode agent the Tools card is switched off, and a save
-that turns a tool on is refused. Neither can change the door's notes; the Memory tab can.
+OpenCode keeps no memory of its own, so it can be given several channels, as Pi can. Neither it
+nor Letta Code can change the door's notes; the Memory tab can.
+
+The Tools card offers what the launcher gives the agent's harness, read from the same table as
+the parser (`toolSupport` in `harnesses.ts`). For Pi that is every choice. For OpenCode it is the
+shell and writing files as off or "Ask an admin", reading files as "Allow" only while the shell
+is off and only when chosen, one list of commands (the ones that never run), and no web, search or kept scratch
+folder. The card is switched off for an OpenCode agent with a channel that hears anyone or one
+with fewer tools, and for every Letta Code agent. A save that asks for more is refused by the
+parser, which is the authority ([`acp.md`](acp.md#opencode-in-the-launcher)).
 
 ## Who started the door
 

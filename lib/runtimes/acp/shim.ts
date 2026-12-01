@@ -47,6 +47,8 @@ export interface AcpShimOptions {
   verdictTimeoutMs?: number
   /** How long a permission request waits in the cell for its answer before the answer is no. */
   vetoTimeoutMs?: number
+  /** How long a permission request waits for the agent's own report of the call's input (client.ts). */
+  inputWaitMs?: number
   /** How long a fresh agent has to start and open its session. */
   startMs?: number
   /** Told of each breach, for tests and the cell's log. */
@@ -78,7 +80,7 @@ export async function startAcpShim(opts: AcpShimOptions): Promise<AcpShim> {
       onExit: (cb) => { child.on('exit', cb); child.on('error', () => cb(null)) },
       kill: () => { child.kill() },
     }, {
-      workDir: opts.workDir, kinds: opts.kinds, expect: opts.expect, vetoTimeoutMs: opts.vetoTimeoutMs, startMs: opts.startMs,
+      workDir: opts.workDir, kinds: opts.kinds, expect: opts.expect, vetoTimeoutMs: opts.vetoTimeoutMs, inputWaitMs: opts.inputWaitMs, startMs: opts.startMs,
       // The agent asks; the door answers. No live turn is a no, and so is a tool this turn was never offered.
       gate: async (call) => {
         const turnId = live.turnId

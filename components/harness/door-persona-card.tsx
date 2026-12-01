@@ -79,9 +79,11 @@ export function DoorPersonaCard({ rules, savedPrompt, onChange }: {
   )
 }
 
-export function DoorMemoryCard({ rules, harnessLabel, writes, onChange }: {
+export function DoorMemoryCard({ rules, harnessLabel, keepsScratch, writes, onChange }: {
   rules: LabConfig
   harnessLabel: string
+  /** Whether the launcher keeps a scratch folder for the agent's harness: `toolSupport(...).keepScratch`. */
+  keepsScratch: boolean
   /** Whether a class of tool that writes to the scratch folder is on. A kept folder needs one. */
   writes: boolean
   onChange: (patch: { memory?: LabConfig['memory']; tools?: LabConfig['tools'] }) => void
@@ -100,9 +102,9 @@ export function DoorMemoryCard({ rules, harnessLabel, writes, onChange }: {
       />
       <Row
         label="Keep the scratch folder after a stop"
-        hint={writes ? 'Off by default. What the agent wrote in its scratch folder comes back when it starts again, up to the folder\'s size. Wipe it on the Memory tab.' : 'Needs writing files or the shell switched on under Tools.'}
+        hint={!keepsScratch ? 'Built for Pi.' : writes ? 'Off by default. What the agent wrote in its scratch folder comes back when it starts again, up to the folder\'s size. Wipe it on the Memory tab.' : 'Needs writing files or the shell switched on under Tools.'}
         checked={kept}
-        disabled={!writes}
+        disabled={!writes || !keepsScratch}
         onChange={(on) => rules.tools && onChange({ tools: { ...rules.tools, keepScratch: on ? true : undefined } })}
       />
     </div>

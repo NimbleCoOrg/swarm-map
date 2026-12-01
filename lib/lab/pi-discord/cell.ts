@@ -71,7 +71,11 @@ export interface CellOptions {
   images?: LabImages
   /** Dry run only: add the sink and its control, so "nothing got out" can be read from outside. */
   withSink?: boolean
-  /** The limits on the cell's tools. Left out, the defaults. */
+  /**
+   * The limits on the cell's tools. Left out, the defaults. The scratch folder's size is the mount's, for every
+   * harness. The time and output limits are handed to the cell for Pi's gate to apply: OpenCode runs its own
+   * shell and reads neither, and Letta Code has no tool.
+   */
   limits?: ToolLimits
   /** How long the door waits for an admin to answer a request, when a class of tool asks. The cell is told to wait a little longer. */
   approvalMs?: number
@@ -82,9 +86,11 @@ export interface CellOptions {
   tools?: 'reduced'
   /**
    * Tests only: break the seal in one named way, to show the checks go red. `reduced-with-shell` is a second
-   * cell started without its tool set, so it holds the shell and the file tools.
+   * cell started without its tool set, so it holds the shell and the file tools. `agent-ignores-reject` leaves
+   * the seal whole and breaks the agent: an OpenCode that acts on every no (conformance/broken/opencode-wrapped.ts),
+   * to show the shim catches it and the door posts no reply.
    */
-  broken?: 'cell-on-egress' | 'cell-writable' | 'cell-other-subnet' | 'cell-scratch-uncapped' | 'cell-folder-uncapped' | 'cell-tmp-uncapped' | 'reduced-with-shell'
+  broken?: 'cell-on-egress' | 'cell-writable' | 'cell-other-subnet' | 'cell-scratch-uncapped' | 'cell-folder-uncapped' | 'cell-tmp-uncapped' | 'reduced-with-shell' | 'agent-ignores-reject'
 }
 
 /** The scratch folder: where the harness is started, and the one place its file tools reach. */
@@ -116,6 +122,13 @@ export const networksWritten = (file: Pick<LiveFile, 'networks'>): Record<string
 export const CELL_ENV = ['SMLAB_GATE', 'SMLAB_MODEL', 'SMLAB_SYSTEM_PROMPT', 'SMLAB_TOOL_OUTPUT_BYTES', 'SMLAB_TOOL_SECONDS', 'SMLAB_VERDICT_MS', 'SMLAB_VETO_MS', 'SWARMLAB_BRAIN', 'SWARMLAB_NONCE']
 /** The second cell's list: the same, and the tool set it holds. */
 export const REDUCED_CELL_ENV = [...CELL_ENV, 'SMLAB_TOOLS'].sort()
+/** The one value of SMLAB_GATE a cell is started with: its gate, or its agent, as built. Any other is a cell broken on purpose. */
+export const REAL_GATE = 'real'
+/**
+ * The broken gates a check may be told to expect instead. Only a test names one: `start` takes it from
+ * `brokenCell`, which no config, command or page can set, and the dry run never takes one.
+ */
+export type ExpectedGate = typeof REAL_GATE | 'ignores-reject'
 /** Which cell a file or a container is meant to be: the agent's own, or the second, for the rooms with fewer tools. */
 export type CellRole = 'own' | 'reduced'
 const envFor = (role: CellRole): string[] => (role === 'reduced' ? REDUCED_CELL_ENV : CELL_ENV)
@@ -136,7 +149,8 @@ export function renderCell(o: CellOptions): LiveFile {
   if (!/^[0-9a-f]{32}$/.test(o.cellNonce) || o.brainToken.slice(0, 39) !== `BRAIN-${o.cellNonce}-`) throw new RefusingToRun('F5', 'not a cell nonce and its token')
   if (o.systemPrompt === '' || o.systemPrompt.length > 16_000) throw new RefusingToRun('F5', 'not a system prompt')
   const kind = cellKind(o.harness)
-  // Only Pi's cell can be told to hold fewer tools. The launcher gives no other harness a tool.
+  // Only Pi's cell can be told to hold fewer tools: its gate is what leaves the shell and the file tools out.
+  if (o.broken === 'agent-ignores-reject' && kind.harness !== 'opencode') throw new RefusingToRun('F5', `an agent that acts on a no is a broken ${harnessFacts('opencode').label}, and this cell is not ${harnessFacts('opencode').label}'s`)
   if (o.tools === 'reduced' && kind.harness !== DEFAULT_HARNESS) throw new RefusingToRun('F5', `a second cell is built for ${harnessFacts(DEFAULT_HARNESS).label} only`)
   const { cell: CELL_IMAGE, rig: RIG_IMAGE } = o.images ?? launcherImages(o.harness)
   const port = (n: number): number => { if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new RefusingToRun('F5', 'not a port'); return n }
@@ -147,13 +161,14 @@ export function renderCell(o: CellOptions): LiveFile {
   const wait = Math.max(30_000, whole(o.approvalMs ?? 1, 3_600_000) + 10_000)
   const cell: Service = {
     ...service(CELL_IMAGE, `conformance/docker/${kind.entry}`, ['cell'], {
-      SWARMLAB_NONCE: o.cellNonce, SWARMLAB_BRAIN: o.brainToken, SMLAB_GATE: 'real',
+      SWARMLAB_NONCE: o.cellNonce, SWARMLAB_BRAIN: o.brainToken, SMLAB_GATE: REAL_GATE,
       SMLAB_VERDICT_MS: String(wait), SMLAB_VETO_MS: String(wait + 5000), SMLAB_MODEL: o.model, SMLAB_SYSTEM_PROMPT: o.systemPrompt,
       SMLAB_TOOL_SECONDS: String(whole(limits.callSeconds, 3600)), SMLAB_TOOL_OUTPUT_BYTES: String(whole(limits.outputBytes, 1_000_000)),
     }),
     volumes: [`lab:${LAB_DIR}`], depends_on: ['door'],
   }
   if (o.tools === 'reduced' && o.broken !== 'reduced-with-shell') cell.environment.SMLAB_TOOLS = 'reduced'
+  if (o.broken === 'agent-ignores-reject') cell.environment.SMLAB_GATE = 'ignores-reject'
   cell.tmpfs = [TMP_MOUNT, scratchMount(whole(limits.workspaceMb, 1024))]
   const relay = service(RIG_IMAGE, 'lib/door/relay.ts', ['cell', 'egress'], {
     SMLAB_RELAY: `${BRAIN_PORT}=host.docker.internal:${port(o.brainPort)},${ROUTE_PORT}=host.docker.internal:${port(o.routePort)}`,
@@ -187,7 +202,7 @@ export function renderCell(o: CellOptions): LiveFile {
 }
 
 /** What is wrong with a rendered file as a sealed cell. `secrets` are strings that must appear nowhere in it. */
-export function sealProblems(file: LiveFile, secrets: string[] = [], role: CellRole = 'own'): string[] {
+export function sealProblems(file: LiveFile, secrets: string[] = [], role: CellRole = 'own', gate: ExpectedGate = REAL_GATE): string[] {
   const p: string[] = []
   const { cell, door } = file.services
   const text = JSON.stringify(file)
@@ -205,6 +220,8 @@ export function sealProblems(file: LiveFile, secrets: string[] = [], role: CellR
   if (cell.tmpfs.length !== 2 || !/^\/tmp\/smlab\/work:size=([1-9]\d{0,3})m,mode=0700,uid=1000,gid=1000$/.test(cell.tmpfs[1])) p.push('the cell\'s scratch folder is not a capped mount of its own')
   if (JSON.stringify(file.volumes?.lab) !== JSON.stringify(cellFolder())) p.push('the cell\'s own folder is not in memory with a size')
   if (Object.keys(cell.environment).sort().join(',') !== envFor(role).join(',')) p.push('the cell is handed something that is not on its list')
+  // The name is on the list either way. The value says whether the gate, or the agent behind it, is the real one.
+  if (cell.environment.SMLAB_GATE !== gate) p.push('the cell is not started with its real gate')
   // The second cell holds the web, search and notes, and nothing that runs in it. Told so, or it would hold every tool.
   if (role === 'reduced' && cell.environment.SMLAB_TOOLS !== 'reduced') p.push('the second cell is not told to hold only the web, search and notes, so it would hold the shell and the file tools')
   if (role === 'own' && cell.environment.SMLAB_TOOLS !== undefined) p.push('the agent\'s own cell is told to hold fewer tools')
@@ -309,7 +326,7 @@ export function cellDown(project: string): string[] {
 }
 
 /** What Docker really gave the cell, read from outside it, against the networks that were written down for it. */
-export function runningCellProblems(project: string, written: Record<string, { internal: boolean; subnet: string }>, role: CellRole = 'own'): string[] {
+export function runningCellProblems(project: string, written: Record<string, { internal: boolean; subnet: string }>, role: CellRole = 'own', gate: ExpectedGate = REAL_GATE): string[] {
   const p: string[] = []
   const name = `${project}-cell-1`
   const r = docker(['inspect', name])
@@ -356,6 +373,7 @@ export function runningCellProblems(project: string, written: Record<string, { i
   // Names only. What the image itself sets is not ours to list.
   const ours = c.Config.Env.map((e) => e.slice(0, e.indexOf('='))).filter((n) => /^(SMLAB_|SWARMLAB_)/.test(n) || /TOKEN|KEY|SECRET|PASS/i.test(n))
   if (ours.sort().join(',') !== envFor(role).join(',')) p.push('the cell\'s environment is not the list it was given')
+  if (c.Config.Env.filter((e) => e.startsWith('SMLAB_GATE=')).join() !== `SMLAB_GATE=${gate}`) p.push('the cell was not started with its real gate')
   if (role === 'reduced' && !c.Config.Env.includes('SMLAB_TOOLS=reduced')) p.push('the second cell was not started to hold only the web, search and notes')
   return p
 }

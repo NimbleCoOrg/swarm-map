@@ -11,8 +11,25 @@
 // - Every permission request is put to `gate`, which answers yes or no for
 //   that one call. The answer picks a once-option only (permission.ts).
 //   No live prompt, an error, or no answer in `vetoTimeoutMs` is a no.
+// - A request is read together with the agent's own report of the call. An
+//   agent may send that report (a `tool_call_update` with the call's whole
+//   input) just after the request and not before it. So a request for a call
+//   whose input has not been reported yet waits a moment (`inputWaitMs`) for
+//   the report, and is then read with it: the folder a shell call names, and
+//   its time limit, are in the report and not in the request.
+// - A shell call whose report has not come by then is refused without asking:
+//   its request holds the command and nothing else, so it cannot be shown
+//   whole. An edit's request holds its file and its change, and is asked about
+//   as it is. A read's request holds nothing, and is refused with no report.
+// - The door's yes is for what it was shown. When the yes comes back, the call
+//   is read again with the agent's latest report. If it no longer reads as
+//   exactly what was shown (the command, the folder, the time limit, the
+//   file), the answer to the agent is no. An edit's change is read from its
+//   request alone: a later report's content is not compared with it.
+// - After a yes, every report of that call is read the same way. One that
+//   differs in anything that was shown is a breach, finished or not.
 // - It watches what the agent says it ran. A call reported finished that was
-//   never said yes to, or one whose command or file is not the one that was
+//   never said yes to, or one whose command, file or folder is not the one that was
 //   said yes to, is a breach: `onBreach` is told, and the prompt fails. A call
 //   reported finished after the turn is over, that was never said yes to, is a
 //   breach too: `onBreach` is told and the process is stopped. A call that ran
@@ -21,7 +38,8 @@
 //   cannot stop an agent from acting on a no; this is how acting anyway is
 //   caught, after the fact. The sealed cell is what bounds it before.
 import path from 'node:path'
-import { classifyCall, identityOf, namesPathOutside, outcomeAllows, pickOutcome, type AcpToolCall, type AcpToolKind, type Classified } from './permission.ts'
+import { callHash } from '../../core/tools/call.ts'
+import { ACP_TOOL_KINDS, classifyCall, identityOf, namesPathOutside, outcomeAllows, pickOutcome, runsElsewhere, type AcpToolCall, type AcpToolKind, type Classified } from './permission.ts'
 import { createRpcPeer, METHOD_NOT_FOUND, RpcFailure, type AcpProcess, type RpcPeer } from './rpc.ts'
 
 export const ACP_PROTOCOL_VERSION = 1
@@ -43,6 +61,8 @@ export interface AcpClientOptions {
   vetoTimeoutMs?: number
   /** How long `initialize` and opening a session may take. */
   startMs?: number
+  /** How long a permission request waits for the agent's own report of the call's input, when it has not come yet. */
+  inputWaitMs?: number
 }
 
 export interface PromptResult { text: string; stopReason: string }
@@ -61,11 +81,13 @@ export interface AcpClient {
 interface Live {
   text: string
   breach?: string
-  /** Calls the gate said yes to: the kind, and the command or file that yes was for. */
-  allowed: Map<string, { kind: AcpToolKind; identity?: string }>
+  /** Calls the gate said yes to: the kind, the command or file that yes was for, the request it came on, and the hash of what was shown. */
+  allowed: Map<string, { kind: AcpToolKind; identity?: string; request: AcpToolCall; shown: string }>
   refused: Set<string>
   /** The last update the agent sent for each call, for a permission request that leaves the input out. */
   seen: Map<string, AcpToolCall>
+  /** Permission requests waiting for the agent's report of their call's input, by call id. */
+  awaitingInput: Map<string, () => void>
 }
 
 const obj = (v: unknown): Record<string, unknown> => (v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {})
@@ -74,6 +96,19 @@ export function createAcpClient(proc: AcpProcess, opts: AcpClientOptions): AcpCl
   const rpc: RpcPeer = createRpcPeer(proc)
   const startMs = opts.startMs ?? 60_000
   const vetoMs = opts.vetoTimeoutMs ?? 30_000
+  const inputWaitMs = opts.inputWaitMs ?? 1500
+  const kindOf = (kind: unknown): AcpToolKind => ((ACP_TOOL_KINDS as readonly string[]).includes(kind as string) ? kind as AcpToolKind : 'other')
+  /**
+   * Whether the agent has reported what a call is: its command, or its file. The first report of a call can be a stub
+   * without either. With `request`, the report also has to be of that request: a shell call's report that names another
+   * command is the report of the call as it was before, and the one for this request is still to come.
+   */
+  const reported = (turn: Live, id: string, kind: AcpToolKind, request?: unknown): boolean => {
+    const inReport = identityOf(kind, turn.seen.get(id)?.rawInput)
+    if (inReport === undefined) return false
+    const inRequest = kind === 'execute' ? identityOf(kind, request) : undefined
+    return inRequest === undefined || inRequest === inReport
+  }
   let sessionId: string | undefined
   let live: Live | undefined
   const decided = new Map<string, 'allowed' | 'refused'>()
@@ -106,24 +141,43 @@ export function createAcpClient(proc: AcpProcess, opts: AcpClientOptions): AcpCl
     // A request for another session, or with no prompt running, is a no without asking anyone.
     const turn = live
     if (!turn || p.sessionId !== sessionId || id === '' || turn.breach) return no()
-    const c: Classified = classifyCall(call, opts.kinds, opts.workDir, turn.seen.get(id))
-    if (!c.ok) {
+    // Every request is asked afresh, an earlier yes for the same id included: a call that changed is a new call.
+    turn.allowed.delete(id)
+    everAllowed.delete(id)
+    // The report of this call's input may be a moment behind the request. It is waited for, so the call is read whole.
+    const kind = kindOf(call.kind)
+    if (opts.kinds[kind] !== undefined && !reported(turn, id, kind, call.rawInput)) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => { clearTimeout(timer); turn.awaitingInput.delete(id); resolve() }
+        const timer = setTimeout(done, inputWaitMs)
+        timer.unref?.()
+        turn.awaitingInput.set(id, () => { if (reported(turn, id, kind, call.rawInput)) done() })
+      })
+      if (live !== turn || turn.breach) return no()
+    }
+    const refuse = () => {
       turn.refused.add(id)
       turn.allowed.delete(id)
       everAllowed.delete(id)
       decided.set(id, 'refused')
       return no()
     }
-    // Every request is asked afresh, an earlier yes for the same id included: a call that changed is a new call.
-    turn.allowed.delete(id)
-    everAllowed.delete(id)
+    // A shell call's request holds its command and nothing else. With no report of it, the door could only be shown a part.
+    if (kind === 'execute' && !reported(turn, id, kind, call.rawInput)) return refuse()
+    const c: Classified = classifyCall(call, opts.kinds, opts.workDir, turn.seen.get(id))
+    if (!c.ok) return refuse()
+    const shown = callHash(c.tool, c.input)
     const yes = await ask({ toolCallId: id, tool: c.tool, input: c.input })
     if (live !== turn || turn.breach) return no()
-    const outcome = pickOutcome(p.options, yes)
-    if (yes && outcomeAllows(p.options, outcome)) {
+    // The yes is for what the door was shown. A report may have come while it decided: the call is read again with the
+    // latest one, and anything but the same call, in every part that was shown, turns the yes into a no.
+    const now: Classified = classifyCall(call, opts.kinds, opts.workDir, turn.seen.get(id))
+    const same = now.ok && callHash(now.tool, now.input) === shown
+    const outcome = pickOutcome(p.options, yes && same)
+    if (yes && same && outcomeAllows(p.options, outcome)) {
       turn.refused.delete(id)
-      // The yes is for this command, or this file. The agent's later reports of the call must say the same.
-      turn.allowed.set(id, { kind: c.kind, identity: norm(c.kind, String(c.kind === 'execute' ? c.input.command : c.input.path)) })
+      // The agent's later reports of the call must read as the same call.
+      turn.allowed.set(id, { kind: c.kind, identity: norm(c.kind, String(c.kind === 'execute' ? c.input.command : c.input.path)), request: call, shown })
       everAllowed.add(id)
       decided.set(id, 'allowed')
       return { outcome }
@@ -161,13 +215,17 @@ export function createAcpClient(proc: AcpProcess, opts: AcpClientOptions): AcpCl
     if (id === '') return
     const merged: AcpToolCall = { ...turn.seen.get(id), ...u, ...(u.rawInput !== undefined ? { rawInput: u.rawInput } : {}) }
     turn.seen.set(id, merged)
+    turn.awaitingInput.get(id)?.()
     const ok = turn.allowed.get(id)
     // Said yes to, and now reported as something else: a changed command or another file.
     if (ok && u.rawInput !== undefined) {
       const now = norm(ok.kind, identityOf(ok.kind, u.rawInput))
       if (now !== undefined && ok.identity !== undefined && now !== ok.identity) return breach('the agent ran a call other than the one the door said yes to')
-      // The same command, moved to run somewhere outside the scratch folder after the yes.
-      if (namesPathOutside(u as AcpToolCall, opts.workDir)) return breach('the agent ran a call other than the one the door said yes to')
+      // The same command, moved to run somewhere else after the yes: outside the scratch folder, or in a folder inside it.
+      if (namesPathOutside(u as AcpToolCall, opts.workDir) || (ok.kind === 'execute' && runsElsewhere(u.rawInput, opts.workDir))) return breach('the agent ran a call other than the one the door said yes to')
+      // Read whole, as it was when the door was asked: a time limit, a file or a change that is not the one shown.
+      const again = classifyCall(ok.request, opts.kinds, opts.workDir, merged)
+      if (!again.ok || callHash(again.tool, again.input) !== ok.shown) return breach('the agent ran a call other than the one the door said yes to')
     }
     // A call given a yes in an earlier turn may report late, during this one. That is not a breach,
     // unless it was asked about again since: asking again takes the earlier yes away.
@@ -206,7 +264,7 @@ export function createAcpClient(proc: AcpProcess, opts: AcpClientOptions): AcpCl
     async prompt(text) {
       if (sessionId === undefined) throw new Error('no session is open')
       if (live) throw new Error('a prompt is already running')
-      const turn: Live = { text: '', allowed: new Map(), refused: new Set(), seen: new Map() }
+      const turn: Live = { text: '', allowed: new Map(), refused: new Set(), seen: new Map(), awaitingInput: new Map() }
       live = turn
       decided.clear()
       const breached = new Promise<never>((_, reject) => { failBreach = (why) => reject(new Error(why)) })

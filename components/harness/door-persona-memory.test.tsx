@@ -51,20 +51,27 @@ describe('the persona box', () => {
 describe('the Memory card', () => {
   it('[U:memory-ui] switches notes on and off, and keeps the scratch folder only when something writes there', () => {
     const spy = vi.fn()
-    const { rerender } = render(<DoorMemoryCard rules={RULES} harnessLabel="Pi" writes={false} onChange={spy} />)
+    const { rerender } = render(<DoorMemoryCard rules={RULES} harnessLabel="Pi" keepsScratch writes={false} onChange={spy} />)
     fireEvent.click(screen.getByRole('switch', { name: 'Keep notes for each room' }))
     expect(spy).toHaveBeenLastCalledWith({ memory: { notes: true } })
     expect(screen.getByRole('switch', { name: 'Keep the scratch folder after a stop' })).toBeDisabled()
     const tools = { enabled: ['shell'], mode: {}, approvalSeconds: 120 }
-    rerender(<DoorMemoryCard rules={{ ...RULES, memory: { notes: true }, tools } as LabConfig} harnessLabel="Pi" writes onChange={spy} />)
+    rerender(<DoorMemoryCard rules={{ ...RULES, memory: { notes: true }, tools } as LabConfig} harnessLabel="Pi" keepsScratch writes onChange={spy} />)
     fireEvent.click(screen.getByRole('switch', { name: 'Keep notes for each room' }))
     expect(spy).toHaveBeenLastCalledWith({ memory: undefined })
     fireEvent.click(screen.getByRole('switch', { name: 'Keep the scratch folder after a stop' }))
     expect(spy).toHaveBeenLastCalledWith({ tools: { ...tools, keepScratch: true } })
-    rerender(<DoorMemoryCard rules={RULES} harnessLabel="Letta Code" writes={false} onChange={spy} />)
+    rerender(<DoorMemoryCard rules={RULES} harnessLabel="Letta Code" keepsScratch={false} writes={false} onChange={spy} />)
     expect(screen.getByText(/Letta Code cannot change them; you can, on the Memory tab/)).toBeInTheDocument()
-    rerender(<DoorMemoryCard rules={RULES} harnessLabel="OpenCode" writes={false} onChange={spy} />)
+    rerender(<DoorMemoryCard rules={RULES} harnessLabel="OpenCode" keepsScratch={false} writes={false} onChange={spy} />)
     expect(screen.getByText(/OpenCode cannot change them; you can, on the Memory tab/)).toBeInTheDocument()
+    // Whether a folder can be kept is what the caller says the launcher holds for the harness, never the harness's name.
+    rerender(<DoorMemoryCard rules={{ ...RULES, tools } as LabConfig} harnessLabel="Pi" keepsScratch={false} writes onChange={spy} />)
+    expect(screen.getByRole('switch', { name: 'Keep the scratch folder after a stop' })).toBeDisabled()
+    expect(screen.getByText('Built for Pi.')).toBeInTheDocument()
+    rerender(<DoorMemoryCard rules={{ ...RULES, tools } as LabConfig} harnessLabel="OpenCode" keepsScratch writes onChange={spy} />)
+    expect(screen.getByRole('switch', { name: 'Keep the scratch folder after a stop' })).toBeEnabled()
+    expect(screen.queryByText('Built for Pi.')).toBeNull()
   })
 })
 

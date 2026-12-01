@@ -15,6 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { Harness } from '@/lib/types'
 import type { DoorAgentView } from '@/lib/services/door-agents'
 import type { DoorRulesRecord } from '@/lib/services/door-record'
+import { toolSupport } from '@/lib/lab/pi-discord/harnesses'
 import { CHANNEL_TOOLS, channelIdsOf, channelRulesOf, MAX_CHANNELS, withChannels, type ChannelTools } from '@/lib/lab/pi-discord/channels'
 import type { Receipt } from '@/lib/door/receipts'
 import { DoorToolsCard, modeOf } from './door-tools-card'
@@ -488,11 +489,12 @@ function RulesForm({ view, running, saving, onSave }: {
             <Field label="USD per million tokens out"><Amount name="model.usdPerMTokOut" value={r.model.usdPerMTokOut} onChange={(usdPerMTokOut) => model({ usdPerMTokOut })} /></Field>
           </div>
         </Card>
-        <DoorToolsCard rules={r} builtFor={view.harness.runtime === 'pi' ? undefined : 'Pi'} onChange={(tools) => set({ ...r, tools })}
+        <DoorToolsCard rules={r} harness={view.harness.runtime} onChange={(tools) => set({ ...r, tools })}
           searchKeyFile={draft.secrets.searchKeyFile ?? ''} onSearchKeyFile={(searchKeyFile) => secret({ searchKeyFile })} />
         <DoorMemoryCard
           rules={r} harnessLabel={view.harness.label}
-          writes={view.harness.runtime === 'pi' && !d.anyoneInChannel && (modeOf(r.tools, 'file_write') !== 'never' || modeOf(r.tools, 'shell') !== 'never')}
+          keepsScratch={toolSupport(view.harness.runtime).keepScratch}
+          writes={!d.anyoneInChannel && (modeOf(r.tools, 'file_write', view.harness.runtime) !== 'never' || modeOf(r.tools, 'shell', view.harness.runtime) !== 'never')}
           onChange={(patch) => {
             const next = { ...r, ...patch }
             if ('memory' in patch && patch.memory === undefined) delete next.memory

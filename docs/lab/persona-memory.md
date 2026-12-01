@@ -175,7 +175,8 @@ audit log.
 
 ## A kept scratch folder
 
-`"tools": { ..., "keepScratch": true }`. It is refused unless writing files or the shell is on.
+`"tools": { ..., "keepScratch": true }`. It is refused unless writing files or the shell is on,
+and for any harness but Pi.
 
 When the agent stops, the launcher reads the scratch folder out of the cell as one tar stream
 (`docker exec`, as the cell's own user) and stores the bytes in the state folder. When it starts,

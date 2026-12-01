@@ -124,11 +124,13 @@ describe('the "Add door agent" form', () => {
     const limits = (radio: HTMLElement) => document.getElementById(radio.getAttribute('aria-describedby')!)!
     expect(limits(letta)).toHaveTextContent(/One room only\. It keeps one memory for the whole agent/)
     expect(limits(pi)).not.toHaveTextContent(/One room only/)
-    // OpenCode is its own choice, with its own version and limits: no tools, and not held to one room.
+    // OpenCode is its own choice, with its own version and limits: tools only with an admin's yes, and not held to one room.
     expect(opencode).toHaveAttribute('value', 'opencode')
     expect(opencode.closest('label')).toHaveTextContent(`OpenCode ${OPENCODE_VERSION}`)
-    expect(limits(opencode)).toHaveTextContent(/No tools: it reads the messages it is sent and answers in text\./)
-    expect(limits(opencode)).not.toHaveTextContent(/One room only|unless its rules switch one on/)
+    expect(limits(opencode)).toHaveTextContent(/No tools unless its rules switch one on: a shell, reading files and writing files, inside its sealed cell\. Every shell command and every file write waits for an admin\./)
+    expect(limits(opencode)).toHaveTextContent(/time and output limits are OpenCode's own/)
+    expect(limits(opencode)).not.toHaveTextContent(/One room only/)
+    expect(limits(letta)).toHaveTextContent(/No tools: it reads the messages it is sent and answers in text\./)
     fireEvent.click(letta)
     expect(letta).toBeChecked()
     expect(pi).not.toBeChecked()

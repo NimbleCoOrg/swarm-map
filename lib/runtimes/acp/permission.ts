@@ -13,8 +13,11 @@
 //   door tool name. Any other kind, `other` included, is refused here.
 // - What the door is shown is worked out from the agent's own description of
 //   the call, the same way every time, so the door's hash names it. A path
-//   outside the scratch folder, or a shell that runs anywhere else, is
-//   refused here without asking anyone.
+//   outside the scratch folder is refused here without asking anyone. So is
+//   a shell call that names a folder to run in other than the scratch folder
+//   itself, or names one that is not plain text: the door is shown the
+//   command and not where it runs, so where it runs is never the agent's to
+//   choose.
 import path from 'node:path'
 
 /** The tool kinds ACP names. A kind not in this list is read as `other`. */
@@ -85,6 +88,21 @@ function pathsNamed(call: AcpToolCall, input: Record<string, unknown>): string[]
   return out
 }
 
+/**
+ * Whether a shell call names a folder to run in that is not the scratch folder itself. A folder inside
+ * the scratch folder counts: what the door shows and hashes is the command, so the same command in
+ * another folder would run on a yes that never showed where. A folder that is named and is not
+ * plain text (a list, a number, an empty string) cannot be read as the scratch folder, so it counts too.
+ */
+export function runsElsewhere(rawInput: unknown, workDir: string): boolean {
+  const input = obj(rawInput)
+  return ['cwd', 'workdir'].some((key) => {
+    if (!Object.hasOwn(input, key) || input[key] === undefined) return false
+    const v = input[key]
+    return typeof v !== 'string' || v === '' || path.resolve(workDir, v) !== path.resolve(workDir)
+  })
+}
+
 /** Whether any path the call names (in its input, or in its locations) is outside the scratch folder. */
 export function namesPathOutside(call: AcpToolCall, workDir: string): boolean {
   return pathsNamed(call, obj(call.rawInput)).some((p) => !insideFolder(workDir, p))
@@ -105,7 +123,12 @@ export function classifyCall(call: AcpToolCall, kinds: Partial<Record<AcpToolKin
   for (const p of [...pathsNamed(call, asked), ...pathsNamed(seen ?? {}, before)]) {
     if (!insideFolder(workDir, p)) return { ok: false, why: 'the call names a path outside the scratch folder' }
   }
+  // The request and the agent's own report are of one call. Where both say what it is and they differ, it is not one call.
+  const [inRequest, inReport] = [identityOf(kind, asked), identityOf(kind, before)]
+  const sameThing = kind === 'execute' ? inRequest === inReport : inRequest !== undefined && inReport !== undefined && path.resolve(workDir, inRequest) === path.resolve(workDir, inReport)
+  if (inRequest !== undefined && inReport !== undefined && !sameThing) return { ok: false, why: 'the request and the agent\'s report of the call do not name the same thing' }
   if (kind === 'execute') {
+    if (runsElsewhere(asked, workDir) || runsElsewhere(before, workDir)) return { ok: false, why: 'a shell call that runs in another folder than the scratch folder' }
     const command = str(asked.command) ?? str(asked.cmd) ?? str(before.command) ?? str(before.cmd)
     if (!command) return { ok: false, why: 'a shell call with no command' }
     // The door's command policy reads a call that is a command and nothing else. A time limit is kept, as it is part of what runs.

@@ -24,9 +24,9 @@ It holds the chat token, the model key, the rules, the receipts and the budget.
 The agent runs in a sealed Docker cell with no token, no real key and no network route except the door.
 The agent is never asked to enforce a rule, so a harness that ignores one changes nothing.
 
-- **Harnesses.** Pi (the default), Letta Code, OpenCode and the Claude Agent SDK run the same harness-neutral conformance suite and pass every check they run. Some checks do not run for every harness; see `conformance/matrix/`. The dashboard creates Pi, Letta Code and OpenCode agents. Tools are for Pi agents only. The Claude Agent SDK runs from the test rig only.
+- **Harnesses.** Pi (the default), Letta Code, OpenCode and the Claude Agent SDK run the same harness-neutral conformance suite and pass every check they run. Some checks do not run for every harness; see `conformance/matrix/`. The dashboard creates Pi, Letta Code and OpenCode agents. Pi and OpenCode agents can be given tools; for OpenCode every shell command and file write waits for an admin. The Claude Agent SDK runs from the test rig only.
 - **Discord rooms.** One agent can sit in several channels. Each channel can have its own rules: who is heard, whether a mention is needed, which tools are allowed.
-- **Approvals in the room (Pi only).** A tool set to `ask` posts the request in the channel. An admin replies approve or deny, or reacts. No answer in time means no.
+- **Approvals in the room (Pi and OpenCode).** A tool set to `ask` posts the request in the channel. An admin replies approve or deny, or reacts. No answer in time means no.
 - **Budget that stops.** A monthly cap per agent. When it is spent, model calls are refused.
 - **What is not proven.** The cell's seal is tested on one machine and one Docker setup. Door agents run in Discord only. Swarm Map shows a `pm2` command to supervise a door; it does not supervise it itself yet.
 

@@ -314,11 +314,22 @@ off for such an agent.
 
 ## OpenCode
 
-Not built in the launcher. The ACP shim can hold a call for the door and checks that a yes names
-the call ([`acp.md`](acp.md)), and the lab's tool checks run against it. The launcher's limits,
-its scratch-folder path gate and its second cell are Pi's, so the launcher refuses a config that
-names OpenCode and switches a tool on, and the dashboard's Tools card is switched off for such an
-agent.
+Built for the ask flow. The ACP shim holds a call for the door and checks that a yes names the
+call ([`acp.md`](acp.md)), and the lab's ask-flow checks run against it. OpenCode runs its own
+tools, so the limits and the scratch-folder link check on this page are Pi's gate's and are not
+held for it.
+
+| Class | OpenCode's tools | Modes |
+|---|---|---|
+| `file_read` | `read` | `ask`, or `allow` while the shell is off. With no mode named, `ask` |
+| `file_write` | `edit`, `write` (both asked about as `edit`, with the diff) | `ask`, also with no mode named |
+| `shell` | `bash` | `ask` |
+
+The launcher and the dashboard's Tools card take those and refuse the rest: a mode not in the
+table, a list of commands that run without a yes, the web and search, a kept scratch folder, and
+a tool for an agent with a channel that hears anyone or one with fewer tools. The block list, the
+approval in the room, the receipts, the calls an hour and the scratch folder's size hold as on
+this page. [`acp.md`](acp.md#opencode-in-the-launcher) has the reason for each row.
 
 ## The Claude Agent SDK
 
@@ -329,10 +340,10 @@ harnesses, so no config can switch a tool on for it.
 
 ## OpenCode, over ACP
 
-Built for the ask flow only. Its shim ([`acp.md`](acp.md)) holds each call while the door asks, and
-a yes is for one call, by its hash. OpenCode runs its own tools, so the scratch folder's link
-checks and the limits are not the shim's to hold, and those checks are listed as not run. It is
-not one of the launcher's harnesses yet.
+In the conformance rig its shim ([`acp.md`](acp.md)) runs the ask-flow checks: it holds each call
+while the door asks, and a yes is for one call, by its hash. OpenCode runs its own tools, so the
+scratch folder's link checks, the command policy's allow list and the limits are not the shim's
+to hold, and those checks (K1, W1, W1+, L1, L2) are listed as not run.
 
 ## Web through the door
 
@@ -498,7 +509,7 @@ the hand-back, where every page and every result already passes.
   `discord.perChannel.<id>.tools` ([`pi-discord.md`](pi-discord.md)), and so was a memory tool,
   `memory_note` ([`persona-memory.md`](persona-memory.md)).
 - **Scanning pages for prompt injection** (see "Scanning what comes back"), a GitHub token, and web
-  for Letta Code, OpenCode or the Claude Agent SDK: like the other tools, the web tools are Pi's only.
+  for Letta Code, OpenCode or the Claude Agent SDK: the web tools are Pi's only.
 - **Limits in the rules record.** They are fixed numbers handed to the door and the cell at start.
 - **"Approve always".** Every call in `ask` mode needs its own yes.
 
@@ -524,6 +535,7 @@ room throughout. No real model, no real chat platform, no real credential.
 | Web and search, real Pi 1.5.2 in the sealed Docker cell | 60 checks pass, the ten web checks among them: the page and the results reached the model in the cell, and the cell reached nothing but the door |
 | The launcher's own cell, with a fake Discord, after the web change | All 20 tests of the Pi launcher's Docker suite pass |
 | Letta Code and the Claude Agent SDK, after the web change | 26 and 36 checks pass as a process, as before. The web checks are listed as not run, with the tools' reason |
+| The launcher's own cell with OpenCode 1.19.5, with a fake Discord | All 28 tests of the OpenCode launcher's Docker suite pass. A shell command waited in the channel, did not run on a tick from the person who asked, from a stranger, or on an admin's tick for an earlier request, and ran on the admin's tick. An admin's no and a timeout each left nothing run. A file write was shown as its diff and waited. A blocked command and a command with a named folder were refused with no request. With file tools and no shell, a read ran with no request and nothing outside the scratch folder reached the model. An OpenCode that acts on a no had its turn failed and its reply not posted. Lines broken on purpose in the shim turned those tests red: the breach report and the folder rule (three tests), a no taken as a yes (five), and the shim's path check together with OpenCode's own (one; with only one of the two broken that test stays green) |
 | Web hand mutations | 67 lines broken one at a time in the allowlist, `decide()`, the fetcher, the search, the door's tickets, the launcher's config, the record, the gate, the shim and the Tools card. 63 turned a named test red. 4 change nothing alone, because a second line holds the same thing; each pair broken together turns a test red, but for the request's own host and port, which only matter if Node ever passed over the checked connection |
 
 The fake-Pi run of the same checks is part of `npx vitest run`. The real runs are the ones under
