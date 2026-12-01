@@ -59,7 +59,7 @@ import secrets as _secrets
 import subprocess
 import sys
 
-GATE_VERSION = "1.1.0"
+GATE_VERSION = "1.1.1"
 
 # ---------------------------------------------------------------- config
 
@@ -391,6 +391,14 @@ HIGH_CONFIDENCE_LABELS = frozenset({
     "openrouter-key", "discord-bot-token", "discord-webhook", "telegram-bot-token",
     "huggingface-token", "npm-token", "gitlab-token", "jwt",
 })
+
+# Detector classes a pull request may allowlist for itself inside its own
+# sanitize.config.json (see new_allow_entries): contact and address shapes only.
+# A fixture address is the normal thing to allowlist, and writing the entry is
+# the only way to add it. Tokens, keys, connection strings, credential
+# assignments, national ids and card numbers are left out on purpose: an entry
+# of that kind is still judged by the base config, config file included.
+SELF_ALLOW_LABELS = frozenset({"email", "us-phone", "intl-phone", "ipv4"})
 
 # Credential-bearing file names are never skipped, wherever they sit.
 _CREDENTIAL_FILE = re.compile(r"^(\.env.*|.+\.env|.+\.pem|.+\.key|id_[a-z0-9_]+(\.pub)?)$", re.I)
@@ -726,8 +734,7 @@ def _report_det_hits(det_hits):
     for rel, hits in det_hits.items():
         print(f"SECRET/PII {rel}:")
         for label, text in hits:
-            shown = text if len(text) < 12 else text[:6] + "…"
-            print(f"  - {label}: {shown}")
+            print(f"  - {label}: {_mask(text)}")
 
 
 def _describe_failure(exc):
@@ -1015,6 +1022,47 @@ def config_problems(cfg):
     return problems
 
 
+def _mask(text):
+    """How a detected value is shown in the log: short ones whole, the rest cut."""
+    return text if len(text) < 12 else text[:6] + "…"
+
+
+def new_allow_entries(root, trusted_allow):
+    """allow_substrings entries of the IN-TREE config that the judging config
+    does not carry: what a pull request is adding to the allowlist.
+
+    On pull_request the gate judges with the base commit's config, and the PR's
+    own config is one of the changed files. An entry that is itself PII-shaped
+    would hard-fail there, so it could never be merged. main() therefore
+    excuses, in the repo-root config file ONLY, a hit whose whole detected value
+    equals one of these entries and whose class is in SELF_ALLOW_LABELS. The
+    comparison is plain equality: the wider email-domain and IPv4 /24 forms of
+    a new entry excuse nothing until the change is merged.
+
+    The rule is about the value, not where in the file it sits, so a comment key
+    may repeat an entry verbatim: the value is already in the file as the entry
+    and a second copy discloses nothing more. Any other value fails as before.
+
+    An in-tree config that is missing, a symlink, not JSON, or rejected by
+    config_problems() yields no entries.
+    """
+    path = os.path.join(root, CONFIG_NAME)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            head = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if config_problems(head):
+        return []
+    out = []
+    for a in head.get("deterministic", {}).get("allow_substrings", []):
+        if a not in trusted_allow and a not in out:
+            out.append(a)
+    return out
+
+
 def check_config(root="."):
     """Validate the repo's config. Returns a list of problems (empty = valid).
 
@@ -1119,6 +1167,10 @@ def main(argv, root=".", client_factory=_make_client):
     # test-fixture paths in skip_paths are excluded. Binaries are scanned too.
     det_hits = {}
     skip_paths = tuple(det_cfg.get("skip_paths", []))
+    # Allowlist entries this change adds to the repo's own config. Empty unless
+    # the judging config is not the in-tree one (the pull-request case).
+    added_allow = None
+    self_allowed = {}
     for rel in candidates:
         path = os.path.join(root, rel)
         if not os.path.islink(path) and not os.path.isfile(path):
@@ -1131,8 +1183,30 @@ def main(argv, root=".", client_factory=_make_client):
             for hit in scan_deterministic(text, allow, det_cfg, only=only):
                 if hit not in hits:
                     hits.append(hit)
+        if os.path.normpath(rel) == CONFIG_NAME:
+            added_allow = new_allow_entries(root, allow)
+            for hit in list(hits):
+                if hit[0] in SELF_ALLOW_LABELS and hit[1] in added_allow:
+                    hits.remove(hit)
+                    self_allowed[hit[1]] = hit[0]
         if hits:
             det_hits[rel] = hits
+
+    # Loud on purpose: the config file passing says nothing about whether the
+    # new entries are acceptable. That is a maintainer's call.
+    if added_allow:
+        n = len(added_allow)
+        print(f"ALLOWLIST {CONFIG_NAME}: {n} new allow_substrings "
+              f"entr{'y' if n == 1 else 'ies'}, not in the config that judges this change:")
+        for a in added_allow:
+            note = (f"{self_allowed[a]}, self-allowed in {CONFIG_NAME} only"
+                    if a in self_allowed else "no self-allow")
+            print(f"  + {_mask(a)}  ({note})")
+        print(f"::warning file={CONFIG_NAME},title=New allowlist entries need review::"
+              f"This change adds {n} entr{'y' if n == 1 else 'ies'} to "
+              f"deterministic.allow_substrings. Every other file was judged without "
+              f"them. A maintainer must review each new entry by hand before merging: "
+              f"it must be a value that cannot be real.")
 
     # ---- Layer 2: semantic, over content-bearing files only
     sem_flagged = {}

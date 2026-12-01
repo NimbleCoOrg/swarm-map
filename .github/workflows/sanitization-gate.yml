@@ -11,7 +11,7 @@ name: sanitization-gate
 #
 #   jobs:
 #     sanitization:
-#       uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.0
+#       uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.1
 #       with:
 #         mode: pr            # or full-tree (scheduled / release audits)
 #       secrets:
@@ -45,6 +45,10 @@ name: sanitization-gate
 #      that select nothing, fails here. Config can never switch layer 1 off,
 #      narrow it, or skip anything but test fixtures; allow entries are exact.
 #      On pull_request, steps 2-3 use the BASE commit's config, never the PR's.
+#      One exception, inside the PR's own sanitize.config.json only: a NEW
+#      allow_substrings entry that is itself an email, phone or IPv4 shape does
+#      not fail that file (it could never be merged otherwise). Exact value
+#      only, never tokens or keys, and each new entry gets a warning for review.
 #   2. Secrets & PII (deterministic). No credential, no network. Runs on EVERY
 #      run, including fork PRs. Hard fail on any hit.
 #   3. Particulars (semantic). Needs OPENROUTER_API_KEY and runs with
@@ -77,7 +81,7 @@ on:
       gate_ref:
         description: "Ref of cyborg-garden/swarm-map to take the gate script from. Leave the default: it matches the tag this workflow was called at."
         type: string
-        default: sanitization-gate-v1.1.0
+        default: sanitization-gate-v1.1.1
       python_version:
         type: string
         default: "3.12"
