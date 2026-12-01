@@ -36,6 +36,13 @@ Modes:
                                               #   (git diff BASE...HEAD, three-dot;
                                               #   BASE from $SANITIZE_BASE_REF,
                                               #   default origin/main)
+  check_sanitization.py --upstream-sync       # a fork's upstream-sync PR: the PR
+                                              #   range, minus files whose bytes
+                                              #   the upstream project publishes
+                                              #   at the same path
+  check_sanitization.py --upstream-sync --scope-only   # print that scope, scan nothing
+  check_sanitization.py --fetch-upstream      # fetch the upstream history that
+                                              #   --upstream-sync compares against
   check_sanitization.py --full-tree           # every git-tracked file (audit)
   check_sanitization.py --all                 # alias for --full-tree
   check_sanitization.py --deterministic-only  # layer 1 only, no key needed
@@ -59,7 +66,7 @@ import secrets as _secrets
 import subprocess
 import sys
 
-GATE_VERSION = "1.1.1"
+GATE_VERSION = "1.2.0"
 
 # ---------------------------------------------------------------- config
 
@@ -842,6 +849,169 @@ def git_changed_files(base_ref="origin/main", root="."):
     return _git_paths(root, "diff", "--name-only", "--diff-filter=d", f"{base_ref}...HEAD")
 
 
+# ---------------------------------------------------------------- upstream-sync scope
+#
+# A fork's upstream-sync pull request carries every file the upstream project
+# changed since the last sync. Those bytes are upstream's public content, and
+# layer 1 reports upstream's own fixtures in them on every sync. This mode
+# removes from the PR range each file whose bytes upstream has published at the
+# same path, and judges the rest exactly as --diff does.
+#
+# What makes it safe for a branch name to choose this mode: the only thing it
+# changes is which files are left out, and a file is left out only when the
+# upstream repository itself already serves the same bytes at the same path on
+# the branch or tag the caller workflow names. Anything the fork wrote, or
+# edited by hand while merging, differs from upstream and is scanned.
+
+UPSTREAM_LOCAL_REF = "refs/sanitization-gate/upstream"
+_UPSTREAM_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+_UPSTREAM_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
+_HEX_ID = re.compile(r"[0-9a-fA-F]{7,64}")
+_UPSTREAM_TIMEOUT = 900
+
+
+class UpstreamUnavailable(RuntimeError):
+    """The upstream side of an upstream-sync run cannot be trusted or reached.
+    Always fatal: the gate never falls back to skipping or to a narrower scan."""
+
+
+def upstream_url(repo):
+    return f"https://github.com/{repo}.git"
+
+
+def _check_upstream_inputs(repo, ref):
+    """The two inputs are data from a workflow file. Refuse anything that is not
+    a plain owner/name and a plain branch or tag name."""
+    if not _UPSTREAM_REPO.fullmatch(repo or ""):
+        raise UpstreamUnavailable("upstream_repo must be a GitHub 'owner/name'")
+    name = repo.split("/", 1)[1]
+    if name in (".", "..") or name.endswith(".git"):
+        raise UpstreamUnavailable("upstream_repo must be a GitHub 'owner/name', without '.git'")
+    if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").strip().lower():
+        raise UpstreamUnavailable("upstream_repo is the repository under review. Name the "
+                                  "project this fork syncs from")
+    if _HEX_ID.fullmatch(ref or ""):
+        # A hosting service can serve a commit by id through a repository whose
+        # own branches and tags never carried it (a commit pushed to any fork of
+        # it). Only a branch or tag name proves the upstream project published it.
+        raise UpstreamUnavailable("upstream_ref must be a branch or tag name, not a commit id")
+    if (not _UPSTREAM_REF.fullmatch(ref or "") or ".." in ref or "//" in ref
+            or ref.endswith(("/", ".lock", ".")) or ref.startswith("refs/")):
+        raise UpstreamUnavailable("upstream_ref must be a plain branch or tag name")
+
+
+def _upstream_git(args, what):
+    """Run git against the upstream side with no credentials and no prompt."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    cmd = ["git", "-c", "credential.helper=", "-c", "http.extraHeader=", *args]
+    try:
+        return subprocess.run(cmd, capture_output=True, check=True, env=env,
+                              timeout=_UPSTREAM_TIMEOUT).stdout
+    except subprocess.TimeoutExpired:
+        raise UpstreamUnavailable(f"{what} timed out") from None
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        err = getattr(exc, "stderr", b"") or b""
+        tail = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [str(exc)]
+        raise UpstreamUnavailable(f"{what} failed: {tail[0]}") from None
+
+
+def fetch_upstream(repo, ref, dest, url=None):
+    """Fetch the history of one upstream branch or tag into a bare repository of
+    its own at ``dest``, as UPSTREAM_LOCAL_REF. Commits and trees only: the
+    comparison needs blob ids, never blob contents. Raises UpstreamUnavailable on
+    any problem. ``url`` exists for the self-tests; the CLI always fetches
+    upstream_url(repo)."""
+    _check_upstream_inputs(repo, ref)
+    url = url or upstream_url(repo)
+    heads, tags = f"refs/heads/{ref}", f"refs/tags/{ref}"
+    listed = _upstream_git(["ls-remote", "--", url, heads, tags], f"listing {repo}")
+    names = {line.split(b"\t", 1)[1].decode("utf-8", "replace")
+             for line in listed.splitlines() if b"\t" in line}
+    source = heads if heads in names else tags if tags in names else None
+    if source is None:
+        raise UpstreamUnavailable(f"{repo} has no branch or tag named '{ref}'")
+    _upstream_git(["init", "-q", "--bare", dest], "creating the upstream store")
+    _upstream_git(["--git-dir", dest, "fetch", "--quiet", "--no-tags", "--filter=blob:none",
+                   "--", url, f"+{source}:{UPSTREAM_LOCAL_REF}"], f"fetching {repo} {source}")
+    _upstream_git(["--git-dir", dest, "rev-parse", "--verify", "--quiet",
+                   UPSTREAM_LOCAL_REF + "^{commit}"], f"resolving {repo} {source}")
+    return source
+
+
+def _worktree_blob_ids(root, rels):
+    """{path: git blob id} of the bytes on disk, the same bytes the scanner
+    reads. Regular files only: a symlink, submodule or directory gets no id, so
+    it can never count as identical to upstream."""
+    regular = [r for r in rels
+               if not os.path.islink(os.path.join(root, r)) and os.path.isfile(os.path.join(root, r))]
+    out = {}
+    for i in range(0, len(regular), 200):
+        chunk = regular[i:i + 200]
+        res = subprocess.run(["git", "hash-object", "--no-filters", "--",
+                              *[os.path.abspath(os.path.join(root, r)) for r in chunk]],
+                             capture_output=True, check=True)
+        ids = res.stdout.decode("ascii").split()
+        if len(ids) != len(chunk):
+            raise UpstreamUnavailable("could not hash the files under review")
+        out.update(zip(chunk, ids))
+    return out
+
+
+def upstream_identical_files(root, candidates, upstream_git_dir):
+    """The candidates whose bytes on disk equal a blob that some commit reachable
+    from the fetched upstream ref carries AT THE SAME PATH.
+
+    Every reachable commit, not only the tip: a sync merges a release, and the
+    upstream branch has usually moved on since. Each commit is compared with its
+    first parent (a root commit with the empty tree), which lists every
+    (path, blob) pair any reachable tree holds. Renames are not followed."""
+    if not upstream_git_dir or not os.path.isdir(upstream_git_dir):
+        raise UpstreamUnavailable("no upstream history was fetched (SANITIZE_UPSTREAM_GIT_DIR)")
+    _upstream_git(["--git-dir", upstream_git_dir, "rev-parse", "--verify", "--quiet",
+                   UPSTREAM_LOCAL_REF + "^{commit}"], "resolving the fetched upstream ref")
+    try:
+        wanted = _worktree_blob_ids(root, candidates)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise UpstreamUnavailable("could not hash the files under review") from None
+    if not wanted:
+        return set()
+    proc = subprocess.Popen(
+        ["git", "--git-dir", upstream_git_dir, "log", "--format=", "--raw", "-z", "--no-abbrev",
+         "--no-renames", "--diff-merges=first-parent", "--root", UPSTREAM_LOCAL_REF, "--"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    identical, pending, tail = set(), None, b""
+    while True:
+        block = proc.stdout.read(1 << 20)
+        tokens = (tail + block).split(b"\0")
+        tail = tokens.pop() if block else b""
+        for tok in tokens:
+            if pending is not None:
+                rel = os.fsdecode(tok)
+                if wanted.get(rel) == pending:
+                    identical.add(rel)
+                pending = None
+                continue
+            fields = tok.lstrip(b"\n").split(b" ")
+            if len(fields) == 5 and fields[0].startswith(b":"):
+                pending = fields[3].decode("ascii")
+        if not block:
+            break
+    if proc.wait() != 0:
+        raise UpstreamUnavailable("reading the upstream history failed")
+    return identical
+
+
+def upstream_sync_scope(root, base_ref):
+    """(files changed in BASE...HEAD, the subset identical to upstream)."""
+    try:
+        changed = git_changed_files(base_ref, root)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise UpstreamUnavailable(f"could not list the files changed in {base_ref}...HEAD") from None
+    identical = upstream_identical_files(
+        root, changed, os.environ.get("SANITIZE_UPSTREAM_GIT_DIR", "").strip())
+    return changed, identical
+
+
 _BINARY_SNIFF = 8192
 
 _BOMS = ((b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
@@ -1098,7 +1268,8 @@ def check_config(root="."):
 
 def main(argv, root=".", client_factory=_make_client):
     args = list(argv)
-    flags = ("--require-semantic", "--deterministic-only", "--require-config", "--check-config")
+    flags = ("--require-semantic", "--deterministic-only", "--require-config", "--check-config",
+             "--scope-only")
     require_semantic = "--require-semantic" in args
     deterministic_only = "--deterministic-only" in args
     require_config = "--require-config" in args
@@ -1113,6 +1284,42 @@ def main(argv, root=".", client_factory=_make_client):
             return 2
         print(f"sanitization: {CONFIG_NAME} is valid.")
         return 0
+
+    if "--fetch-upstream" in argv:
+        repo = os.environ.get("SANITIZE_UPSTREAM_REPO", "").strip()
+        dest = os.environ.get("SANITIZE_UPSTREAM_GIT_DIR", "").strip()
+        try:
+            if not dest:
+                raise UpstreamUnavailable("SANITIZE_UPSTREAM_GIT_DIR is not set")
+            # The ref is not stripped: stray whitespace is refused, never repaired.
+            source = fetch_upstream(repo, os.environ.get("SANITIZE_UPSTREAM_REF", ""), dest)
+        except UpstreamUnavailable as exc:
+            print(f"ERROR: upstream-sync: {exc}. The upstream ref could not be fetched, so "
+                  f"failing closed: nothing is scanned against it and nothing is skipped.")
+            return 2
+        print(f"upstream-sync: fetched {repo} {source}")
+        return 0
+
+    upstream_sync = bool(args) and args[0] == "--upstream-sync"
+    if "--scope-only" in argv and not upstream_sync:
+        print("ERROR: --scope-only goes with --upstream-sync.")
+        return 2
+    if upstream_sync:
+        base_ref = os.environ.get("SANITIZE_BASE_REF", "").strip() or "origin/main"
+        try:
+            sync_changed, sync_identical = upstream_sync_scope(root, base_ref)
+        except UpstreamUnavailable as exc:
+            print(f"ERROR: upstream-sync: {exc}. Failing closed: without the upstream "
+                  f"history no file can be shown to be upstream's.")
+            return 2
+        sync_scanned = [c for c in sync_changed if c not in sync_identical]
+        print(f"upstream-sync scope: {len(sync_changed)} file(s) in the PR range, "
+              f"{len(sync_identical)} identical to upstream and not scanned, "
+              f"{len(sync_scanned)} scanned")
+        if "--scope-only" in argv:
+            for rel in sync_scanned:
+                print(f"  scan {rel}")
+            return 0
 
     if deterministic_only and require_semantic:
         print("ERROR: --deterministic-only and --require-semantic are contradictory.")
@@ -1137,6 +1344,8 @@ def main(argv, root=".", client_factory=_make_client):
 
     if args and args[0] in ("--full-tree", "--all"):
         candidates = git_tracked_files(root)
+    elif upstream_sync:
+        candidates = sync_scanned
     elif args and args[0] == "--diff":
         base_ref = os.environ.get("SANITIZE_BASE_REF", "").strip() or "origin/main"
         candidates = git_changed_files(base_ref, root)
