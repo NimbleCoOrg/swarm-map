@@ -367,12 +367,21 @@ door, the relay, the rules and the receipts are the same code. What differs:
 
 - **The cell image.** `smlabpd-cell:opencode-<version>-<source>`, built from the same Dockerfile
   as the conformance rig's OpenCode cell. The rig image is shared with Pi.
-- **No tools.** A config that names OpenCode and sets `tools` to switch on a class, the web or
-  search is refused: tools are built for Pi only. OpenCode is started with every tool of its own
-  denied. It reads the messages it is sent and answers in text.
+- **Tools.** `tools.enabled` can switch on the shell, reading files and
+  writing files. The shell and writing files are `ask` or off. Reading files is `ask`, or `allow`
+  while the shell is off. Every class with no mode named asks, so reading is allowed only where
+  `tools.mode.file_read` says `allow`. No shell command runs without a yes:
+  `tools.commands.allow` has to be empty, with the shell on or off, and `tools.commands.block` is
+  read as for Pi. The web,
+  search and `tools.keepScratch` are refused. The reasons are in
+  [`acp.md`](acp.md#opencode-in-the-launcher). With no tool switched on, OpenCode is started with
+  every tool of its own denied.
+- **Limits.** The scratch folder's size, the tool calls an hour and the turn's time limit are the
+  launcher's. A shell command's time and output limits are OpenCode's own.
 - **Several channels.** OpenCode keeps no memory of its own, so `discord.channelIds` works as it
-  does for Pi: each channel is a conversation of its own, and all of them run in the one cell. There is no
-  [second cell](#two-cells), because no channel has fewer tools than another.
+  does for Pi: each channel is a conversation of its own, and all of them run in the one cell.
+  There is no [second cell](#two-cells) for OpenCode. So a config with a channel that hears
+  anyone, or one with fewer tools (`perChannel`), is refused while a tool is switched on.
 - **Notes.** With `memory.notes` on, the agent is given a room's notes and told it cannot change
   them. It has no `memory_note` tool.
 - **What the agent is told about itself.** The same text Pi gets, in place of OpenCode's own

@@ -184,7 +184,7 @@ A small guard process runs beside each agent. It owns chat in, chat out, model t
 - [x] Claude Agent SDK behind the door (test rig only)
 - [x] OpenCode behind the door, through the ACP shim
 - [x] Door agents created, started, stopped and edited from the dashboard (Pi, Letta Code and OpenCode)
-- [x] Tools in the cell, off by default, with an admin's yes in the room for `ask`
+- [x] Tools in the cell, off by default, with an admin's yes in the room for `ask` (Pi and OpenCode)
 - [x] Web reading and search through the door, by allowlist or the open web
 - [x] Persona, and per-room notes that survive a restart
 - [x] One agent in several Discord channels, with per-channel rules

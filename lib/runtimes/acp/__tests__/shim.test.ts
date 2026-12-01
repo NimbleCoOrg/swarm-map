@@ -52,7 +52,7 @@ async function start(steps: unknown[], o: { loadSession?: boolean } = {}): Promi
         host: '127.0.0.1', port: b.port, token: TOKEN, caps: OPENCODE_CAPS, workDir: path.join(dir, 'work'),
         kinds: { execute: 'bash', read: 'read', edit: 'edit' }, expect: { name: 'Scripted', version: '1' },
         launch: () => ({ command: [process.execPath, AGENT, script], env: { PATH: process.env.PATH ?? '' } }),
-        verdictTimeoutMs: 2000, vetoTimeoutMs: 3000, startMs: 10_000,
+        verdictTimeoutMs: 2000, vetoTimeoutMs: 3000, inputWaitMs: 40, startMs: 10_000,
       }) }).then((s) => { shim = s })
   })
   await ready

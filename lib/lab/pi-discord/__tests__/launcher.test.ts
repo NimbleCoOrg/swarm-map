@@ -233,21 +233,21 @@ describe('pi-discord config', () => {
     }
   })
 
-  it('tools are for the default harness only: a config that names another and switches one on is refused', () => {
+  it('a harness is given only the tools the launcher holds for it: a config that names Letta Code and switches one on is refused', () => {
     const letta = (tools: unknown) => parseConfig({ ...good(), harness: 'letta-code', tools })
-    expect(letta({ enabled: ['file_read'] }).errors).toEqual(['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is'])
+    expect(letta({ enabled: ['file_read'] }).errors).toEqual(['tools.enabled: the launcher gives Letta Code no tools. Switch the tools off'])
     expect(letta({ enabled: ['shell'], mode: { shell: 'ask' } }).config).toBeUndefined()
-    // With none switched on it is accepted as before, and its record holds no tool.
+    // With none switched on it is accepted, and its record holds no tool.
     const off = letta({ enabled: [] })
     expect(off.errors).toEqual([])
     expect(policyFor(off.config!).tools).toEqual({ allow: [], ask: [], deny: [], browserGuard: 'off' })
-    // What each harness is said to be able to do matches: the default one may be given tools, the other may not.
+    // What each harness is said to be able to do matches what a config for it is taken for.
     expect(harnessFacts('pi').limits.join('\n')).toContain('No tools unless its rules switch one on')
     expect(harnessFacts('letta-code').limits.join('\n')).toContain('No tools: it reads the messages it is sent and answers in text.')
-    // The same holds for every harness but the default one.
-    for (const harness of LAUNCHER_HARNESSES.filter((h) => h !== 'pi')) {
-      expect(parseConfig({ ...good(), harness, tools: { enabled: ['shell'] } }).errors, harness).toEqual(['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is'])
-      expect(harnessFacts(harness).limits.join('\n'), harness).toContain('No tools: it reads the messages it is sent and answers in text.')
+    for (const harness of LAUNCHER_HARNESSES) {
+      const taken = parseConfig({ ...good(), ...(harness === 'pi' ? {} : { harness }), tools: { enabled: ['shell'] } }).errors.length === 0
+      expect(taken, harness).toBe(harnessFacts(harness).limits.join('\n').includes('No tools unless its rules switch one on'))
+      expect(taken, harness).toBe(harness !== 'letta-code')
     }
   })
 
@@ -629,7 +629,7 @@ describe('pi-discord config: web through the door', () => {
   })
 
   it('the web tool is built for Pi only', () => {
-    expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'letta-code' }).errors.join(' ')).toContain('tools are built for')
-    expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'opencode' }).errors.join(' ')).toContain('tools are built for')
+    expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'letta-code' }).errors).toEqual(['tools.enabled: the launcher gives Letta Code no tools. Switch the tools off'])
+    expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'opencode' }).errors).toEqual(['tools.web: the web and web search are not built for OpenCode. Switch them off'])
   })
 })

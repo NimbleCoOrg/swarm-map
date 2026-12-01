@@ -23,9 +23,9 @@ import { createSanitizer } from '../../door/sanitizer.ts'
 import { createFileLedger, createMemoryLedger } from '../../door/spend-ledger.ts'
 import { onFreeSubnets, pickSubnets, usedSubnets } from '../../../conformance/docker/subnets.ts'
 import { DEFAULT_TOOL_LIMITS } from '../../core/tools/call.ts'
-import { cellDown, cellStopStart, cellUp, type CellRole, KEPT_SCRATCH_FILE, KEPT_SCRATCH_RULES_FILE, keptScratchPlan, readScratch, writeScratch, docker, dockerProblems, findTargets, launcherImages, networksWritten, probeCell, renderCell, runningCellProblems, scratchProblems, sealProblems, type CellOptions } from './cell.ts'
+import { cellDown, cellStopStart, cellUp, type CellRole, type ExpectedGate, REAL_GATE, KEPT_SCRATCH_FILE, KEPT_SCRATCH_RULES_FILE, keptScratchPlan, readScratch, writeScratch, docker, dockerProblems, findTargets, launcherImages, networksWritten, probeCell, renderCell, runningCellProblems, scratchProblems, sealProblems, type CellOptions } from './cell.ts'
 import { approvalSecondsOf, channelIdsOf, harnessOf, reducedRoomsOf, turnSecondsOf, policyFor, statusOf, systemPromptFor, toolModes, type LabConfig } from './config.ts'
-import { DEFAULT_HARNESS, harnessFacts, type LauncherHarness } from './harnesses.ts'
+import { DEFAULT_HARNESS, harnessFacts, harnessPolicyProblems, isLauncherHarness, type LauncherHarness } from './harnesses.ts'
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 
@@ -33,7 +33,11 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
  * What is running. `reducedProject` is the second cell, for the channels with fewer tools, and is written
  * only when there is one: a record for one cell is as it always was.
  */
-export interface RunRecord { pid: number; project: string; agentId: string; policyHash: string; startedAt: string; reducedProject?: string }
+export interface RunRecord {
+  pid: number; project: string; agentId: string; policyHash: string; startedAt: string; reducedProject?: string
+  /** Written only for a run a test started with a cell broken on purpose (`StartOptions.brokenCell`). A real run has no such line. */
+  brokenCell?: string
+}
 export interface Running { project: string; reducedProject?: string; door: Door; stop(): Promise<void> }
 export interface Check { id: string; title: string; pass: boolean; detail: string }
 
@@ -97,6 +101,12 @@ export interface StartOptions {
   cellRedialMs?: number
   /** Tests only: start the cell again even though it reached the door, to show the door takes the cell that comes back. The command line never sets this. */
   redialCell?: boolean
+  /**
+   * Tests only: start an OpenCode that acts on a no, to show the door posts no reply for it. No config, command or
+   * page sets this. With it the seal checks are told to expect that one broken gate; without it they refuse any gate
+   * but the real one. The start says so in its log, loudly, and writes it in the run record.
+   */
+  brokenCell?: 'agent-ignores-reject'
 }
 
 /** What the last step of a start asks of the door, of Docker and of the clock. A test hands in all three. */
@@ -139,11 +149,22 @@ export async function joinCell(d: JoinDeps, o: { redialMs: number; readyMs: numb
 
 /** Bring one agent up. Either everything is up when this returns, or nothing is left running. */
 export async function start(o: StartOptions): Promise<Running> {
+  // The rules the door is about to be handed, held to what the launcher gives this harness (harnesses.ts). The parser
+  // refuses the same things. This is the second check, for rules that reached a start some other way: it comes before
+  // a folder is made, before Docker is asked anything, and long before a cell or a door exists.
+  const harness = harnessOf(o.config)
+  if (!isLauncherHarness(harness)) throw new Error(`not a harness the launcher has a cell for: ${String(harness)}`)
+  const policy = policyFor(o.config)
+  const unheld = harnessPolicyProblems(harness, policy, { reducedRooms: reducedRoomsOf(o.config), keepScratch: o.config.tools?.keepScratch === true })
+  if (unheld.length > 0) throw new Error(`the rules give ${harnessFacts(harness).label} what the launcher does not hold for it: ${unheld.join('; ')}`)
+  // The gate the seal checks expect. Anything else in the cell, as written or as Docker made it, stops the start.
+  const gate: ExpectedGate = o.brokenCell === 'agent-ignores-reject' ? 'ignores-reject' : REAL_GATE
+  if (o.brokenCell !== undefined && o.brokenCell !== 'agent-ignores-reject') throw new Error('not a way a test may break the cell')
+  if (o.brokenCell) o.log(`TESTS ONLY: THIS CELL IS BROKEN ON PURPOSE (${o.brokenCell}). Its agent acts on a no. Never run a real agent this way`)
   const stateDir = prepareStateDir(o.stateDir)
   const previous = readRun(stateDir)
   if (previous && alive(previous.pid)) throw new Error(`this agent is already running (pid ${previous.pid}). Stop it first`)
   // Named once, checked against the code on disk, and the cell is started from exactly these.
-  const harness = harnessOf(o.config)
   const images = launcherImages(harness)
   const dockerIssues = dockerProblems(images, harness)
   if (dockerIssues.length > 0) throw new Error(dockerIssues.join('; '))
@@ -164,7 +185,6 @@ export async function start(o: StartOptions): Promise<Running> {
   const project = `smlab-${nonce}`
   const cellNonce = randomBytes(16).toString('hex')
   const brainToken = `BRAIN-${cellNonce}-${randomBytes(8).toString('hex')}`
-  const policy = policyFor(o.config)
   const receipts = createReceiptLog({ file: path.join(stateDir, 'receipts.jsonl') })
   const [brainPort, routePort] = [await freePort(), await freePort()]
   if (o.config.tools?.web?.search === true && !o.secrets.searchKey) throw new Error('web search is on, but there is no search key')
@@ -176,8 +196,8 @@ export async function start(o: StartOptions): Promise<Running> {
   // Where a class of tool waits for an admin, the door waits this long, and the cell is told to wait a little longer.
   const approvalSeconds = approvalSecondsOf(o.config)
   const approvalMs = approvalSeconds === undefined ? undefined : approvalSeconds * 1000
-  const cellOptions: CellOptions = { harness, nonce, cellNonce, brainToken, brainPort, routePort, model: o.config.model.id, systemPrompt: systemPromptFor(o.config), images, subnets: cellSubnets(pickSubnets(3, [])), limits: DEFAULT_TOOL_LIMITS, approvalMs }
-  const problems = sealProblems(renderCell(cellOptions), secrets)
+  const cellOptions: CellOptions = { harness, nonce, cellNonce, brainToken, brainPort, routePort, model: o.config.model.id, systemPrompt: systemPromptFor(o.config), images, subnets: cellSubnets(pickSubnets(3, [])), limits: DEFAULT_TOOL_LIMITS, approvalMs, ...(o.brokenCell ? { broken: o.brokenCell } : {}) }
+  const problems = sealProblems(renderCell(cellOptions), secrets, 'own', gate)
   if (problems.length > 0) throw new Error(`the cell is not sealed: ${problems.join('; ')}`)
 
   // The second cell, when a channel has fewer tools than the agent's own: a cell of its own, built with the
@@ -254,7 +274,7 @@ export async function start(o: StartOptions): Promise<Running> {
 
   try {
     // Written first, so `stop` can clean up whatever happens next.
-    writeFileSync(runFile(stateDir), JSON.stringify({ pid: process.pid, project, agentId: policy.agentId, policyHash: policy.hash, startedAt: new Date().toISOString(), ...(second ? { reducedProject: second.project } : {}) } satisfies RunRecord) + '\n', { mode: 0o600 })
+    writeFileSync(runFile(stateDir), JSON.stringify({ pid: process.pid, project, agentId: policy.agentId, policyHash: policy.hash, startedAt: new Date().toISOString(), ...(second ? { reducedProject: second.project } : {}), ...(o.brokenCell ? { brokenCell: o.brokenCell } : {}) } satisfies RunRecord) + '\n', { mode: 0o600 })
     route = await startModelRoute({
       upstream: o.config.model.baseUrl, upstreamKey: o.secrets.modelKey, placeholder: `PLACEHOLDER-${cellNonce}`, shape: OPENAI_CHAT,
       policy: () => door?.policy() ?? policy, receipts,
@@ -271,13 +291,13 @@ export async function start(o: StartOptions): Promise<Running> {
     // Docker says so: what was made is removed, and the cell is started on others.
     const file = onFreeSubnets({ count: 3, used: blocksInUse }, (picked) => {
       const onThese = renderCell({ ...cellOptions, subnets: cellSubnets(picked) })
-      const unsealed = sealProblems(onThese, secrets)
+      const unsealed = sealProblems(onThese, secrets, 'own', gate)
       if (unsealed.length > 0) throw new Error(`the cell is not sealed: ${unsealed.join('; ')}`)
       writeFileSync(composePath, JSON.stringify(onThese, null, 2), { mode: 0o600 })
       cellUp(onThese, composePath)
       return onThese
     }, () => { cellDown(project) })
-    const running = runningCellProblems(project, networksWritten(file))
+    const running = runningCellProblems(project, networksWritten(file), 'own', gate)
     if (running.length > 0) throw new Error(`the cell is not sealed: ${running.join('; ')}`)
     o.log(`cell up and sealed (${project})`)
     cellIsUp = true
@@ -318,7 +338,7 @@ export async function start(o: StartOptions): Promise<Running> {
     await joinCell({
       ready: (ms) => withTimeout(door!.shimConnected().then(() => true), ms, '').catch(() => false),
       stopStart: (what) => cellStopStart(project, what),
-      sealProblems: () => runningCellProblems(project, networksWritten(file)),
+      sealProblems: () => runningCellProblems(project, networksWritten(file), 'own', gate),
       pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: Date.now, log: o.log,
     }, { redialMs: o.cellRedialMs ?? 3_000, readyMs: o.cellReadyMs ?? 60_000, force: o.redialCell === true })

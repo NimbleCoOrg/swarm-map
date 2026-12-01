@@ -208,17 +208,37 @@ describe('creating a door agent', () => {
     expect(svc.view('h_oc_one').problems.rules).toEqual([])
   })
 
-  it('an OpenCode agent is refused tools when its rules are saved, and what was stored is unchanged', async () => {
+  it('an OpenCode agent is refused what the launcher does not give it when its rules are saved, and what was stored is unchanged', async () => {
     svc.create('oc-one', 'opencode')
     await svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one' }, secrets, version: 1 })
     const stored = fs.readFileSync(paths('h_oc_one').config, 'utf8')
-    for (const tools of [{ enabled: ['shell'], mode: {}, approvalSeconds: 120 }, { enabled: [], mode: {}, approvalSeconds: 120, web: { allow: ['example.org'] } }]) {
+    for (const [tools, why] of [
+      [{ enabled: ['shell'], mode: { shell: 'allow' }, approvalSeconds: 120 }, /^tools\.mode\.shell: on OpenCode every shell command waits for an admin/],
+      [{ enabled: ['file_write'], mode: { file_write: 'allow' }, approvalSeconds: 120 }, /^tools\.mode\.file_write: on OpenCode every file write waits for an admin/],
+      [{ enabled: [], mode: {}, approvalSeconds: 120, web: { allow: ['example.org'] } }, /^tools\.web: the web and web search are not built for OpenCode/],
+      [{ enabled: ['shell'], mode: {}, approvalSeconds: 120, keepScratch: true }, /^tools\.keepScratch: keeping the scratch folder is not built for OpenCode/],
+    ] as const) {
       const refused = await refusal(() => svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one', tools }, secrets, version: 2 }))
       expect(refused.status).toBe(422)
-      expect(refused.details).toEqual(['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is'])
+      expect(refused.details).toHaveLength(1)
+      expect(refused.details?.[0]).toMatch(why)
     }
     expect(fs.readFileSync(paths('h_oc_one').config, 'utf8')).toBe(stored)
     expect('tools' in JSON.parse(stored)).toBe(false)
+  })
+
+  it('an OpenCode agent may be given the cell tools with an admin\'s yes, and a Letta Code agent may not', async () => {
+    svc.create('oc-one', 'opencode')
+    const tools = { enabled: ['shell', 'file_read', 'file_write'], mode: { shell: 'ask', file_read: 'ask', file_write: 'ask' }, approvalSeconds: 120 }
+    await svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one', tools }, secrets, version: 1 })
+    const config = JSON.parse(fs.readFileSync(paths('h_oc_one').config, 'utf8'))
+    expect(config).toMatchObject({ agentId: 'oc-one', harness: 'opencode', tools })
+    expect(parseConfig(config).errors).toEqual([])
+    expect(svc.view('h_oc_one').problems.rules).toEqual([])
+    svc.create('lc-one', 'letta-code')
+    const refused = await refusal(() => svc.saveRules('h_lc_one', { rules: { ...RULES, agentId: 'lc-one', tools }, secrets, version: 1 }))
+    expect(refused.status).toBe(422)
+    expect(refused.details).toEqual(['tools.enabled: the launcher gives Letta Code no tools. Switch the tools off'])
   })
 
   it('an OpenCode agent may be given a second channel, which a Letta Code agent may not', async () => {
@@ -269,8 +289,9 @@ describe('what the page is told about the harness and who started the door', () 
     svc.create('oc-one', 'opencode')
     const oc = svc.view('h_oc_one').harness
     expect(oc).toMatchObject({ runtime: 'opencode', label: 'OpenCode', version: '1.19.5', oneRoomOnly: false })
-    expect(oc.limits.join('\n')).toMatch(/No tools: it reads the messages it is sent and answers in text\./)
-    expect(oc.limits.join('\n')).not.toMatch(/One room only|unless its rules switch one on/)
+    expect(oc.limits.join('\n')).toMatch(/No tools unless its rules switch one on: a shell, reading files and writing files/)
+    expect(oc.limits.join('\n')).not.toMatch(/One room only/)
+    expect(lc.limits.join('\n')).toMatch(/No tools: it reads the messages it is sent and answers in text\./)
   })
 
   it('says nothing about who started a door that is stopped', async () => {

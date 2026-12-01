@@ -13,7 +13,8 @@ import HarnessesPage from '@/app/(dashboard)/harnesses/page'
 import { usd } from './door-agent-page'
 import { commandsOf, mayChoose, modeOf, namesIn, TOOL_ROWS, withMode } from './door-tools-card'
 import { DEFAULT_COMMANDS } from '@/lib/core/tools/command-policy'
-import { parseConfig, statusOf, toolModes } from '@/lib/lab/pi-discord/config'
+import { parseConfig, statusOf, toolModes, type ToolsConfig } from '@/lib/lab/pi-discord/config'
+import { LAUNCHER_HARNESSES } from '@/lib/lab/pi-discord/harnesses'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), loading: vi.fn() } }))
@@ -59,7 +60,7 @@ let answers: Record<string, unknown>
 const native = { prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() }
 const RUNNING = { state: 'running', pid: 1, startedAt: '2026-11-16T12:00:00.000Z', cellSealed: true, sealCheckedAt: '2026-11-16T11:59:00.000Z', rulesInForce: true, startedBy: 'page' }
 const LETTA = { runtime: 'letta-code', label: 'Letta Code', version: '0.34.60', oneRoomOnly: true, limits: ['One room only. It keeps one memory for the whole agent, so it is given its one channel and no other for as long as its door runs.', 'No tools: it reads the messages it is sent and answers in text.', 'No direct messages.'] }
-const OPENCODE = { runtime: 'opencode', label: 'OpenCode', version: '1.19.5', oneRoomOnly: false, limits: ['It keeps no memory of its own. It remembers a conversation only until it is restarted.', 'No tools: it reads the messages it is sent and answers in text.', 'No direct messages.'] }
+const OPENCODE = { runtime: 'opencode', label: 'OpenCode', version: '1.19.5', oneRoomOnly: false, limits: ['It keeps no memory of its own. It remembers a conversation only until it is restarted.', 'No tools unless its rules switch one on: a shell, reading files and writing files, inside its sealed cell.', 'No direct messages.'] }
 
 beforeEach(() => {
   nav.push.mockReset()
@@ -347,6 +348,45 @@ describe('the page of a door agent', () => {
     }
   })
 
+  it('for each harness, the card reads a record the way the launcher does, offers only what the launcher takes, and refuses to offer only what it refuses', () => {
+    for (const harness of LAUNCHER_HARNESSES) {
+      const base = { agentId: 'an-agent', ...(harness === 'pi' ? {} : { harness }), discord: RULES.discord, budget: RULES.budget, model: RULES.model }
+      const MODES = ['never', 'ask', 'allow'] as const
+      // Every setting of the three classes the launcher takes for this harness, with each mode named and with none.
+      const starts: ToolsConfig[] = []
+      for (const file_read of MODES) for (const file_write of MODES) for (const shell of MODES) {
+        const mode = { file_read, file_write, shell }
+        const enabled = TOOL_ROWS.map((r) => r.key).filter((k) => mode[k] !== 'never')
+        for (const named of [true, false]) starts.push({ enabled, mode: named ? Object.fromEntries(enabled.map((k) => [k, mode[k]])) : {}, approvalSeconds: 120 })
+      }
+      let taken = 0
+      for (const start of starts) {
+        const config = parseConfig({ ...base, tools: start }).config
+        if (!config) continue
+        taken++
+        for (const row of TOOL_ROWS) {
+          expect(modeOf(config.tools, row.key, harness), `${harness} ${JSON.stringify(start)} ${row.key}`).toBe(toolModes(config)[row.key])
+          for (const mode of MODES) {
+            const next = withMode(config.tools, row.key, mode, harness)
+            const parsed = parseConfig({ ...base, tools: next })
+            const what = `${harness} ${JSON.stringify(start)} ${row.key}=${mode}`
+            if (mayChoose(config.tools, row.key, mode, harness)) {
+              expect(parsed.errors, what).toEqual([])
+              expect(toolModes(parsed.config!)[row.key], what).toBe(mode)
+            } else {
+              // Not offered. Written anyway, exactly as asked, it is a config the launcher refuses.
+              expect(parseConfig({ ...base, tools: { ...next, mode: { ...config.tools?.mode, ...next.mode, [row.key]: mode } } }).errors, what).not.toEqual([])
+            }
+          }
+        }
+      }
+      // Of the 54 records: Letta Code takes the two with nothing on. Pi refuses three, a shell that asks with writing that does
+      // not. OpenCode takes every one that names no mode, and ten of the ones that name each.
+      expect(taken, harness).toBe(harness === 'letta-code' ? 2 : harness === 'opencode' ? 37 : 51)
+      expect(commandsOf(undefined, harness)).toEqual(harness === 'pi' ? DEFAULT_COMMANDS : { allow: [], block: DEFAULT_COMMANDS.block })
+    }
+  })
+
   it('shows every reason a save was refused', async () => {
     fail['PUT /api/harnesses/h_pi_one/door/rules'] = { status: 422, body: { error: 'Not saved. The rules were refused', details: ['budget.monthlyUsd: must be a number above 0'] } }
     await openPage()
@@ -504,12 +544,12 @@ describe('what the Overview says about the door, plainly', () => {
 describe('a Letta Code agent behind a door', () => {
   beforeEach(() => { current = view({ harness: LETTA, record: { ...view().record, runtime: 'letta-code' } }) })
 
-  it('has its Tools card switched off, and says tools are built for the other harness', async () => {
+  it('has its Tools card switched off, and says the launcher gives it no tools', async () => {
     await openPage()
     await openTab('Rules')
     const card = await screen.findByTestId('door-tools-card')
     expect(((within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => !el.name.startsWith('tools.web.'))).map((el) => [el.value, el.disabled])).toEqual([['never', true], ['never', true], ['never', true]])
-    expect(within(card).getByRole('note')).toHaveTextContent('Tools are built for Pi only')
+    expect(within(card).getByRole('note')).toHaveTextContent('The launcher gives Letta Code no tools.')
   })
 
   it('shows its harness in the badge and on the Overview', async () => {
@@ -548,13 +588,39 @@ describe('a Letta Code agent behind a door', () => {
 describe('an OpenCode agent behind a door', () => {
   beforeEach(() => { current = view({ harness: OPENCODE, record: { ...view().record, runtime: 'opencode' } }) })
 
-  it('has its Tools card switched off, and says tools are built for the other harness', async () => {
+  it('has a Tools card it can use: the three cell tools, each asking an admin, saved as a config the launcher takes', async () => {
     await openPage()
     await openTab('Rules')
     const card = await screen.findByTestId('door-tools-card')
-    expect(((within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => !el.name.startsWith('tools.web.'))).map((el) => [el.value, el.disabled])).toEqual([['never', true], ['never', true], ['never', true]])
+    const cellTools = () => (within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => !el.name.startsWith('tools.web.'))
+    expect(cellTools().map((el) => [el.value, el.disabled])).toEqual([['never', false], ['never', false], ['never', false]])
+    // The web is the door's through Pi's gate: switched off here, and said to be.
     expect((within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => el.name.startsWith('tools.web.')).every((el) => el.disabled)).toBe(true)
-    expect(within(card).getByRole('note')).toHaveTextContent('Tools are built for Pi only')
+    expect(card).toHaveTextContent('The web and web search are not built for OpenCode.')
+    // Allow is not offered for the shell or for writing files.
+    for (const name of ['Shell', 'Write files']) {
+      expect([...(within(card).getByRole('combobox', { name }) as HTMLSelectElement).options].filter((o) => !o.disabled).map((o) => o.value), name).toEqual(['never', 'ask'])
+    }
+    fireEvent.change(within(card).getByRole('combobox', { name: 'Shell' }), { target: { value: 'ask' } })
+    fireEvent.change(within(card).getByRole('combobox', { name: 'Write files' }), { target: { value: 'ask' } })
+    fireEvent.change(within(card).getByRole('combobox', { name: 'Read files' }), { target: { value: 'ask' } })
+    expect([...(within(card).getByRole('combobox', { name: 'Read files' }) as HTMLSelectElement).options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(['never', 'ask'])
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(requests.some((r) => r.method === 'PUT')).toBe(true))
+    const tools = (requests.find((r) => r.method === 'PUT')!.body as { rules: { tools: ToolsConfig } }).rules.tools
+    expect(tools).toEqual({ enabled: ['file_read', 'file_write', 'shell'], mode: { shell: 'ask', file_write: 'ask', file_read: 'ask' }, approvalSeconds: 120 })
+    const parsed = parseConfig({ agentId: 'oc-one', harness: 'opencode', discord: RULES.discord, budget: RULES.budget, model: RULES.model, tools })
+    expect(parsed.errors).toEqual([])
+    expect(toolModes(parsed.config!)).toEqual({ file_read: 'ask', file_write: 'ask', shell: 'ask' })
+  })
+
+  it('keeping the scratch folder is not offered to it, and is said to be Pi\'s', async () => {
+    current.record.rules = { ...RULES, tools: { enabled: ['shell'], mode: { shell: 'ask' }, approvalSeconds: 120 } } as typeof RULES
+    await openPage()
+    await openTab('Rules')
+    const keep = await screen.findByRole('switch', { name: 'Keep the scratch folder after a stop' })
+    expect(keep).toBeDisabled()
+    expect(screen.getByText('Built for Pi.')).toBeInTheDocument()
   })
 
   it('shows its harness in the badge and on the Overview', async () => {
@@ -564,7 +630,7 @@ describe('an OpenCode agent behind a door', () => {
       await openPage()
       expect(screen.getByText('OpenCode · door')).toBeInTheDocument()
       expect(screen.getByText('Harness').parentElement).toHaveTextContent('OpenCode 1.19.5, pinned')
-      expect(screen.getByText(/No tools: it reads the messages it is sent/)).toBeInTheDocument()
+      expect(screen.getByText(/No tools unless its rules switch one on: a shell, reading files and writing files/)).toBeInTheDocument()
     } finally { ROW.runtime = original }
   })
 

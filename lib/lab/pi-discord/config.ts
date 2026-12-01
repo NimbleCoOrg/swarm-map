@@ -12,7 +12,7 @@ import { validatePolicy } from '../../core/policy/validate.ts'
 import { TOOL_SLICE_CLASSES, type SliceClass, type ToolMode } from '../../core/tools/call.ts'
 import { commandListsProblems, DEFAULT_COMMANDS, type CommandLists } from '../../core/tools/command-policy.ts'
 import { egressHostsFor, MAX_WEB_ENTRIES, parseWebEntry, type WebEntry } from '../../core/tools/web.ts'
-import { DEFAULT_HARNESS, harnessFacts, isLauncherHarness, LAUNCHER_HARNESSES, type LauncherHarness } from './harnesses.ts'
+import { DEFAULT_HARNESS, harnessFacts, harnessPolicyProblems, hasCellTools, isLauncherHarness, LAUNCHER_HARNESSES, toolSupport, type LauncherHarness } from './harnesses.ts'
 import { normalisePersona, personaDocumentProblem } from './persona.ts'
 import { CHANNEL_DEFAULTS, CHANNEL_TOOLS, channelIdsOf, channelRulesOf, MAX_CHANNELS, type ChannelRules, type ChannelTools } from './channels.ts'
 
@@ -91,7 +91,10 @@ export interface LabConfig {
     typing?: boolean
   }
   budget: { monthlyUsd: number }
-  /** Tools the agent may use, all inside its sealed cell. Left out, it has none. See docs/lab/tools-slice.md. */
+  /**
+   * Tools the agent may use, all inside its sealed cell. Left out, it has none. See docs/lab/tools-slice.md.
+   * Which of them a harness is given, and in which modes, is in harnesses.ts (toolSupport).
+   */
   tools?: ToolsConfig
   model: {
     /** An OpenAI-compatible base URL, ending in /v1. */
@@ -108,7 +111,8 @@ export interface ToolsConfig {
   /**
    * How a class that is switched on is decided: `allow` runs it, `ask` waits for an admin's yes in
    * the channel, `never` switches it off again. Left out, shell asks, reading files is allowed, and
-   * writing files asks when the shell does and is allowed when it does not.
+   * writing files asks when the shell does and is allowed when it does not. For OpenCode every class
+   * left out asks (harnesses.ts): `allow` is only ever what the config says in so many words.
    *
    * Shell `ask` with file_write `allow` is refused: a yes to `sh run.sh` would run whatever the
    * agent wrote into run.sh without asking, and the admin is shown the command, not the file.
@@ -148,16 +152,28 @@ export interface ToolsConfig {
 export const NO_TOOLS: ToolsConfig = { enabled: [], mode: {}, approvalSeconds: 120 }
 const TOOL_MODES: ToolMode[] = ['never', 'ask', 'allow']
 
-/** How each class is decided under a config: `never` for one that is not switched on. */
-export function toolModes(c: Pick<LabConfig, 'tools'>): Record<SliceClass, ToolMode> {
+/**
+ * How each class is decided under a config: `never` for one that is not switched on. A class with no
+ * mode named gets the default for its class. For a harness whose omitted modes ask (harnesses.ts), or one
+ * that is not given that default, it gets `ask`.
+ */
+export function toolModes(c: Pick<LabConfig, 'tools' | 'harness'>): Record<SliceClass, ToolMode> {
   const t = c.tools ?? NO_TOOLS
-  const modeOf = (k: SliceClass, fallback: ToolMode): ToolMode => (!t.enabled.includes(k) ? 'never' : t.mode[k] ?? fallback)
+  const support = toolSupport(harnessOf(c))
+  const modeOf = (k: SliceClass, fallback: ToolMode): ToolMode => (!t.enabled.includes(k) ? 'never' : t.mode[k] ?? (support.omittedModeAsks || (fallback === 'allow' && !support.modes[k].includes('allow')) ? 'ask' : fallback))
   const shell = modeOf('shell', 'ask')
-  return { file_read: modeOf('file_read', 'allow'), file_write: modeOf('file_write', shell === 'ask' ? 'ask' : 'allow'), shell }
+  return {
+    file_read: modeOf('file_read', support.readAllowNeedsNoShell && shell !== 'never' ? 'ask' : 'allow'),
+    file_write: modeOf('file_write', shell === 'ask' ? 'ask' : 'allow'), shell,
+  }
 }
-/** The command lists the shell is held to: the config's own, or the shipped ones. */
-export function commandsOf(c: Pick<LabConfig, 'tools'>): CommandLists {
-  return c.tools?.commands ?? DEFAULT_COMMANDS
+/**
+ * The command lists the shell is held to: the config's own, or the shipped ones. For a harness with no
+ * list of commands that skip the yes, that list is empty whatever the config holds, and the block list stands.
+ */
+export function commandsOf(c: Pick<LabConfig, 'tools' | 'harness'>): CommandLists {
+  const lists = c.tools?.commands ?? DEFAULT_COMMANDS
+  return toolSupport(harnessOf(c)).commandAllowList ? lists : { allow: [], block: lists.block }
 }
 /**
  * How long the door gives one turn, not counting time spent waiting for an admin. With no tools a
@@ -166,7 +182,7 @@ export function commandsOf(c: Pick<LabConfig, 'tools'>): CommandLists {
  * long as the model route waits for one call (ten minutes). The harness does not stop when the
  * door stops waiting, so a shorter limit only drops an answer that was still coming.
  */
-export function turnSecondsOf(c: Pick<LabConfig, 'tools'>): number {
+export function turnSecondsOf(c: Pick<LabConfig, 'tools' | 'harness'>): number {
   return Object.values(toolModes(c)).some((m) => m !== 'never') ? 600 : 180
 }
 /** How a web fetch is decided: `never` with the public web off and no address on the list. */
@@ -183,7 +199,7 @@ export function webEntries(c: Pick<LabConfig, 'tools'>): WebEntry[] {
   return (c.tools?.web?.allow ?? []).map(parseWebEntry).filter((e): e is WebEntry => !('problem' in e))
 }
 /** The seconds the door waits for an admin, or undefined when no class asks. */
-export function approvalSecondsOf(c: Pick<LabConfig, 'tools'>): number | undefined {
+export function approvalSecondsOf(c: Pick<LabConfig, 'tools' | 'harness'>): number | undefined {
   return Object.values(toolModes(c)).includes('ask') || webMode(c) === 'ask' || searchMode(c) === 'ask' ? (c.tools ?? NO_TOOLS).approvalSeconds : undefined
 }
 
@@ -358,6 +374,41 @@ export function parseConfig(raw: unknown, opts: { allowLoopbackModel?: boolean }
   if (config.discord.anyoneInChannel && anyTool) {
     return { errors: ['tools.enabled: an agent that hears anyone in the channel gets no tools. Switch the tools off, or name who it hears'] }
   }
+  const chosen = toolModes(config)
+  // Which tools a harness is given, and in which modes, is one table (harnesses.ts). What it is not given is refused
+  // here with a line about the setting, and again when a start hands the door its rules (harnessPolicyProblems).
+  if (isLauncherHarness(harness) && harness !== DEFAULT_HARNESS) {
+    const support = toolSupport(harness)
+    const label = harnessFacts(harness).label
+    const anyWeb = webMode(config) !== 'never' || searchMode(config) !== 'never'
+    if (!hasCellTools(harness) && (anyTool || anyWeb)) return { errors: [`tools.enabled: the launcher gives ${label} no tools. Switch the tools off`] }
+    if (!support.web && anyWeb) return { errors: [`tools.web: the web and web search are not built for ${label}. Switch them off`] }
+    const ownShell = `${label} runs its own shell, and the launcher's time and output limits are not applied to it`
+    if (chosen.shell === 'allow' && !support.modes.shell.includes('allow')) {
+      return { errors: [`tools.mode.shell: on ${label} every shell command waits for an admin. Set it to ask, or switch it off. ${ownShell}`] }
+    }
+    if (chosen.file_write === 'allow' && !support.modes.file_write.includes('allow')) {
+      return { errors: [`tools.mode.file_write: on ${label} every file write waits for an admin. Set it to ask, or switch it off. ${label} writes the file itself, and a path is checked only as it is written`] }
+    }
+    if (support.readAllowNeedsNoShell && chosen.file_read === 'allow' && chosen.shell !== 'never') {
+      return { errors: [`tools.mode.file_read: on ${label}, with the shell on, reading files has to ask too (or be off). ${label} follows a link in the scratch folder, and a shell command can make one`] }
+    }
+    // Refused with the shell off too: a list that could do nothing is not kept, to do something later.
+    if (hasCellTools(harness) && !support.commandAllowList && ((t.commands as CommandLists | undefined)?.allow.length ?? 0) > 0) {
+      return { errors: [`tools.commands.allow: on ${label} every shell command waits for an admin, so this list has to be empty. ${ownShell}`] }
+    }
+    if (!support.keepScratch && t.keepScratch === true) return { errors: [`tools.keepScratch: keeping the scratch folder is not built for ${label}. Leave it off`] }
+    // With one cell, a tool that is refused in a room is still in the cell that room's turns run in. A second cell is what
+    // keeps it out, and there is none for this harness: so such a room and a cell tool do not go together.
+    if (!support.secondCell && anyTool) {
+      for (const cid of channelIdsOf(config).slice(1)) {
+        const rules = channelRulesOf(config, cid)
+        if (rules.tools !== 'inherit' || rules.anyoneInChannel) {
+          return { errors: [`discord.perChannel.${cid}: ${label} has one cell for every channel, so an agent with a channel that hears anyone, or one with fewer tools, gets no shell or file tools. Switch the tools off, or make that channel as the agent's own`] }
+        }
+      }
+    }
+  }
   // A channel that hears anyone is a public room: it gets none of the shell and file tools, and reads the public
   // web only with an admin's yes. Refused here, as for an agent that hears anyone; decide() says the same no.
   for (const cid of channelIdsOf(config).slice(1)) {
@@ -372,7 +423,6 @@ export function parseConfig(raw: unknown, opts: { allowLoopbackModel?: boolean }
   }
   // What an admin is shown for a shell call is the command, not the files it runs. If the agent can write files
   // without asking, a yes to `sh run.sh` is a yes to whatever it put in run.sh, so the two do not go together.
-  const chosen = toolModes(config)
   if (chosen.shell === 'ask' && chosen.file_write === 'allow') {
     return { errors: ['tools.mode.file_write: with shell set to ask, writing files has to ask too (or be off). Otherwise the agent could write a script without asking and an admin would approve only its name'] }
   }
@@ -380,12 +430,9 @@ export function parseConfig(raw: unknown, opts: { allowLoopbackModel?: boolean }
   if (t.keepScratch === true && chosen.file_write === 'never' && chosen.shell === 'never') {
     return { errors: ['tools.keepScratch: nothing writes to the scratch folder. Switch on writing files or the shell, or leave it off'] }
   }
-  // The launcher's tools are the default harness's: its gate keeps file tools in the scratch folder and applies the limits, and the
-  // second cell is built from it. Any other harness is refused tools here, whatever its own shim could be offered.
-  if (harness !== DEFAULT_HARNESS && (anyTool || webMode(config) !== 'never' || searchMode(config) !== 'never')) {
-    return { errors: [`tools.enabled: tools are built for ${harnessFacts(DEFAULT_HARNESS).label} only. Switch the tools off, or leave the harness as it is`] }
-  }
-  const problems = validatePolicy(policyFor(config))
+  const policy = policyFor(config)
+  // The same table once more, read from the record itself: nothing above may let through what a start would refuse.
+  const problems = [...validatePolicy(policy), ...(isLauncherHarness(harness) ? harnessPolicyProblems(harness, policy, { reducedRooms: reducedRoomsOf(config), keepScratch: t.keepScratch === true }) : [])]
   return problems.length > 0 ? { errors: problems.map((p) => `policy: ${p}`) } : { config, errors: [] }
 }
 
@@ -394,7 +441,7 @@ export function parseConfig(raw: unknown, opts: { allowLoopbackModel?: boolean }
  * `none`), when the agent's own channel has a shell or file tool. That cell is built with the web, search
  * and notes only, so those tools are not in it at all. Empty, and there is one cell, as there always was.
  */
-export function reducedRoomsOf(c: Pick<LabConfig, 'discord' | 'tools'>): string[] {
+export function reducedRoomsOf(c: Pick<LabConfig, 'discord' | 'tools' | 'harness'>): string[] {
   if (!Object.values(toolModes(c)).some((m) => m !== 'never')) return []
   return channelIdsOf(c).slice(1).filter((id) => channelRulesOf(c, id).tools !== 'inherit')
 }
@@ -417,9 +464,10 @@ export function harnessLines(c: Pick<LabConfig, 'harness'>): string[] {
  * What the agent is told it is, in place of the harness's own introduction
  * (Pi's says it is a coding assistant that can run commands, which is not
  * true here). The name and the description come from the config. What it can
- * and cannot do is written here, from what this launcher really starts: no
- * tools, text in and text out, one channel. It comes last and says nothing
- * above changes it, so a description cannot hand the agent a tool by saying so.
+ * and cannot do is written here, from what this launcher really starts: the
+ * tools its rules switch on and no other, text in and text out, its channels.
+ * It comes last and says nothing above changes it, so a description cannot
+ * hand the agent a tool by saying so.
  *
  * A persona document goes between the first line and that statement. It sets
  * how the agent talks. It is introduced as such, and the statement after it
@@ -457,6 +505,9 @@ export function systemPromptFor(c: LabConfig): string {
     `Your tools work in a box of your own with no network: one small scratch folder, which is ${c.tools?.keepScratch === true ? 'kept when you are restarted' : 'emptied when you are restarted'}.`,
     ...(asks.length > 0 ? [`Before you ${asks.map((k) => names[k]).join(' or ')}, an admin is shown exactly what you asked for, in the channel, and has to say yes. If nobody says yes it does not happen, and you say so plainly.`] : []),
     ...(modes.shell !== 'never' && commandsOf(c).allow.length > 0 ? [`A shell command made only of these, with nothing written to a file and no path outside your scratch folder, runs without anyone being asked: ${commandsOf(c).allow.join(', ')}.`] : []),
+    // OpenCode's shell tool takes a working folder beside the command. The shim refuses any but the scratch folder itself
+    // (lib/runtimes/acp/permission.ts), so that what an admin is shown is all of what runs. The model is told, so it does not ask for one.
+    ...(modes.shell !== 'never' && harnessOf(c) === 'opencode' ? ['Every shell command runs from your scratch folder. One that names another working folder is refused: change folder inside the command.'] : []),
     ...(modes.shell !== 'never' && commandsOf(c).block.length > 0 ? [`These never run, whoever says yes: ${commandsOf(c).block.join(', ')}, and deleting folders outside your scratch folder.`] : []),
     `What you cannot do: ${off.map((k) => `${names[k]}, `).join('')}reach anything on a network${web === 'never' ? '' : ' from your box'}, ${rest}`,
   ]
@@ -530,7 +581,7 @@ export function toolsLine(c: LabConfig): string {
   if (on.length === 0 && !webPart) return 'tools: none'
   const wait = approvalSecondsOf(c)
   const cmds = commandsOf(c)
-  const policyLine = modes.shell === 'never' ? '' : `. Shell commands: ${cmds.allow.length} names run without a yes, ${cmds.block.length} never run`
+  const policyLine = modes.shell === 'never' ? '' : `. Shell commands: ${toolSupport(harnessOf(c)).commandAllowList ? `${cmds.allow.length} names run without a yes` : 'every one waits for a yes'}, ${cmds.block.length} never run`
   const cell = on.length === 0 ? '' : `all inside the cell: ${on.map((k) => `${names[k]} (${modes[k] === 'ask' ? 'an admin has to say yes' : 'allowed'})`).join(', ')}${policyLine}`
   return `tools, ${[cell, webPart].filter(Boolean).join('; ')}${wait === undefined ? '' : `. An admin has ${wait} seconds to answer`}`
 }

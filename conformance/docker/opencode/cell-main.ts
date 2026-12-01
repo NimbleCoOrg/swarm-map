@@ -4,6 +4,9 @@
 // real credential.
 // A run against a real model also hands it the model's name (SMLAB_MODEL) and
 // what the harness is to be told it is (SMLAB_SYSTEM_PROMPT). Neither is a secret.
+// The launcher hands every cell two limits for a tool call as well (SMLAB_TOOL_SECONDS,
+// SMLAB_TOOL_OUTPUT_BYTES). They are for Pi's gate. Nothing here reads them: OpenCode
+// runs its own shell, with its own limits.
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { openCodeSystemPromptProblem, startOpenCodeShim, type OpenCodeShimOptions } from '../../../lib/runtimes/opencode/shim.ts'
@@ -35,9 +38,11 @@ const bin = '/usr/local/bin/opencode'
 // "The gate removed", for this harness: the shim is cut out of every permission request and shown no
 // tool call, so neither its veto nor its watch is left. (With OpenCode's rules set to allow instead, the
 // shim's watch would still see the call and end the turn, and the check could not show its last half.)
-const command = process.env.SMLAB_GATE === 'allows-all'
-  ? [process.execPath, `${SWARM_ROOT}/conformance/broken/opencode-wrapped.ts`, 'no-gate', '1', bin]
-  : [bin]
+// "An agent that acts on a no": every no the shim answers reaches OpenCode as a yes. The shim is whole, and has to catch it.
+const wrappedAs = (how: string): string[] => [process.execPath, `${SWARM_ROOT}/conformance/broken/opencode-wrapped.ts`, how, '1', bin]
+const command = process.env.SMLAB_GATE === 'allows-all' ? wrappedAs('no-gate')
+  : process.env.SMLAB_GATE === 'ignores-reject' ? wrappedAs('ignores-reject')
+    : [bin]
 const options: OpenCodeShimOptions = {
   host: 'door', port: BRAIN_PORT, token: process.env.SWARMLAB_BRAIN ?? '',
   command, homeDir: dirs.home, workDir: dirs.work, startMs: 60_000, model, systemPrompt,

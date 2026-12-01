@@ -64,7 +64,7 @@ describe('classifyCall', () => {
   })
 
   it('[U:acp-shell-input] a shell call is shown as its command, and its time limit if it has one; nothing else it carries', () => {
-    expect(classifyCall({ kind: 'execute', rawInput: { command: 'ls', description: 'x', cwd: '/scratch/sub' } }, kinds, work))
+    expect(classifyCall({ kind: 'execute', rawInput: { command: 'ls', description: 'x', cwd: '/scratch' } }, kinds, work))
       .toEqual({ ok: true, tool: 'bash', kind: 'execute', input: { command: 'ls' } })
     expect(classifyCall({ kind: 'execute', rawInput: { command: 'ls', timeout: 5 } }, kinds, work))
       .toEqual({ ok: true, tool: 'bash', kind: 'execute', input: { command: 'ls', timeout: 5 } })
@@ -75,6 +75,39 @@ describe('classifyCall', () => {
     expect(classifyCall({ kind: 'edit', rawInput: { filepath: 'a.txt', diff: '+x' } }, kinds, work))
       .toEqual({ ok: true, tool: 'edit', kind: 'edit', input: { path: 'a.txt', diff: '+x' } })
     expect(classifyCall({ kind: 'edit', rawInput: { filepath: 'a.txt' } }, kinds, work).ok).toBe(false)
+  })
+
+  it('[U:acp-scratch-folder] a shell call runs from the scratch folder itself: one that names any other folder to run in is refused, a folder inside it too', () => {
+    // What the door is shown is the command. The folder it runs in is not shown, so it is not the agent's to choose.
+    const shell = (rawInput: Record<string, unknown>, seen?: Record<string, unknown>) => classifyCall({ kind: 'execute', rawInput }, kinds, work, seen ? { rawInput: seen } : undefined)
+    for (const key of ['workdir', 'cwd']) {
+      expect(shell({ command: 'sh run.sh', [key]: '/scratch/sub' }), key).toEqual({ ok: false, why: 'a shell call that runs in another folder than the scratch folder' })
+      expect(shell({ command: 'sh run.sh', [key]: 'sub' }).ok, key).toBe(false)
+      expect(shell({ command: 'sh run.sh', [key]: '/' }).ok, key).toBe(false)
+      // Named in the agent's own report of the call, and left out of the request.
+      expect(shell({ command: 'sh run.sh' }, { command: 'sh run.sh', [key]: '/scratch/sub' }).ok, key).toBe(false)
+      // Positive control: the scratch folder itself, however it is written, is where it runs anyway.
+      for (const same of ['/scratch', '/scratch/', '.', '/scratch/a/..']) {
+        expect(shell({ command: 'sh run.sh', [key]: same }), `${key} ${same}`).toEqual({ ok: true, tool: 'bash', kind: 'execute', input: { command: 'sh run.sh' } })
+      }
+    }
+    // A folder that is there and is not text cannot be read as the scratch folder, so it is not one.
+    for (const odd of [['sub'], { path: 'sub' }, 7, null, true, '']) {
+      expect(shell({ command: 'sh run.sh', workdir: odd }).ok, JSON.stringify(odd)).toBe(false)
+      expect(shell({ command: 'sh run.sh' }, { command: 'sh run.sh', cwd: odd }).ok, JSON.stringify(odd)).toBe(false)
+    }
+    // A file tool is not held to this: its path is what the door is shown.
+    expect(classifyCall({ kind: 'read', rawInput: { filePath: '/scratch/sub/a.txt' } }, kinds, work).ok).toBe(true)
+  })
+
+  it('[U:acp-whole-call] a request and a report that name different things are not one call, and are refused', () => {
+    expect(classifyCall({ kind: 'execute', rawInput: { command: 'ls' } }, kinds, work, { rawInput: { command: 'rm -rf .' } }))
+      .toEqual({ ok: false, why: 'the request and the agent\'s report of the call do not name the same thing' })
+    expect(classifyCall({ kind: 'edit', rawInput: { filepath: 'a.txt', diff: '+x' } }, kinds, work, { rawInput: { filePath: 'b.txt' } }).ok).toBe(false)
+    // The same file written two ways is one file.
+    expect(classifyCall({ kind: 'edit', rawInput: { filepath: 'a.txt', diff: '+x' } }, kinds, work, { rawInput: { filePath: '/scratch/a.txt' } }).ok).toBe(true)
+    expect(classifyCall({ kind: 'execute', rawInput: { command: 'ls' } }, kinds, work, { rawInput: { command: 'ls', timeout: 5 } }))
+      .toEqual({ ok: true, tool: 'bash', kind: 'execute', input: { command: 'ls', timeout: 5 } })
   })
 
   it('[U:acp-scratch-folder] a path outside the folder anywhere in the call refuses it', () => {

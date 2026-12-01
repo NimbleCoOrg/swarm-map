@@ -91,14 +91,18 @@ describe('what each harness is, from what its shim declares', () => {
     for (const h of LAUNCHER_HARNESSES) expect(harnessFacts(h).limits.join('\n')).toMatch(/No tools/)
   })
 
-  it('OpenCode is said to keep no memory and to have no tools, and is not said to have one room only', () => {
+  it('OpenCode is said to keep no memory, to have tools only when its rules switch one on, and is not said to have one room only', () => {
     expect(harnessFacts('opencode').limits).toEqual([
       'It keeps no memory of its own. It remembers a conversation only until it is restarted.',
-      'No tools: it reads the messages it is sent and answers in text.',
+      'No tools unless its rules switch one on: a shell, reading files and writing files, inside its sealed cell. Every shell command and every file write waits for an admin.',
+      'A shell command\'s time and output limits are OpenCode\'s own.',
+      'No web and no search. No tools for an agent with a channel that hears anyone, or one with fewer tools.',
       'No direct messages.',
     ])
-    // Pi's line says its rules can switch a tool on. That is not true of OpenCode here, so it is not said of it.
-    expect(harnessFacts('opencode').limits.join('\n')).not.toMatch(/unless its rules switch one on|One room only/)
+    expect(harnessFacts('opencode').limits.join('\n')).not.toMatch(/One room only/)
+    // Pi's line says a tool waits for an admin only for the shell. OpenCode's is its own, and Letta Code's says none.
+    expect(harnessFacts('opencode').limits).not.toContain(harnessFacts('pi').limits[1])
+    expect(harnessFacts('letta-code').limits.join('\n')).not.toMatch(/unless its rules switch one on/)
   })
 
   it('OpenCode may be given several channels: its policy fits what its shim declares', () => {
@@ -106,7 +110,7 @@ describe('what each harness is, from what its shim declares', () => {
     expect(two.errors).toEqual([])
     expect(two.config!.discord.channelIds).toEqual(['710000000000000001', '710000000000000002'])
     expect(fitProblems(policyFor(two.config!), harnessFacts('opencode').caps)).toEqual([])
-    // It has no tools, so no channel has fewer than another and there is one cell.
+    // With no tool switched on, no channel has fewer than another and there is one cell.
     expect(reducedRoomsOf(two.config!)).toEqual([])
     expect(systemPromptFor(two.config!)).toContain('a chat assistant in 2 Discord channels')
   })
@@ -249,8 +253,8 @@ describe('what Letta Code is told it is', () => {
   })
 })
 
-describe('what OpenCode is told it is, and that it is given no tools', () => {
-  it('is told exactly what Pi is told: nothing is added for it', () => {
+describe('what OpenCode is told it is, and that it is given no tool its rules do not switch on', () => {
+  it('with no tool switched on, is told exactly what Pi is told: nothing is added for it', () => {
     const pi = systemPromptFor(parseConfig(good()).config!)
     const oc = systemPromptFor(parseConfig(good({ harness: 'opencode' })).config!)
     expect(oc).toBe(pi)
@@ -265,20 +269,15 @@ describe('what OpenCode is told it is, and that it is given no tools', () => {
     expect(config.agent.build?.prompt).toBe(prompt)
   })
 
-  it('tools are refused for it, whichever is asked for: a class, the web, or search', () => {
-    const refused = ['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is']
+  it('the web and search are refused for it, and with nothing switched on its record lets no class of tool through', () => {
+    // Which cell tools it is given, and in which modes, is in opencode-tools.test.ts.
+    const refused = ['tools.web: the web and web search are not built for OpenCode. Switch them off']
     const oc = (tools: unknown) => parseConfig(good({ harness: 'opencode', tools }))
-    for (const enabled of [['file_read'], ['file_write'], ['shell'], ['shell', 'file_read', 'file_write']]) {
-      const r = oc({ enabled })
-      expect(r.config, enabled.join()).toBeUndefined()
-      expect(r.errors, enabled.join()).toEqual(refused)
-    }
     expect(oc({ enabled: [], web: { allow: ['en.wikipedia.org'] } }).errors).toEqual(refused)
-    expect(oc({ enabled: [], web: { mode: 'public', allow: [] } }).errors).toEqual(refused)
+    expect(oc({ enabled: [], web: { mode: 'public', allow: [], approval: 'ask' } }).errors).toEqual(refused)
     expect(oc({ enabled: [], web: { allow: [], search: true } }).errors).toEqual(refused)
     // The same settings are taken for Pi, so it is the harness that is refused them and not the settings.
-    expect(parseConfig(good({ tools: { enabled: ['file_read'] } })).errors).toEqual([])
-    // With none switched on it is accepted, and its record lets no class of tool through.
+    expect(parseConfig(good({ tools: { enabled: [], web: { allow: ['en.wikipedia.org'] } } })).errors).toEqual([])
     const off = oc({ enabled: [] })
     expect(off.errors).toEqual([])
     expect('tools' in off.config!).toBe(false)

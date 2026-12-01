@@ -146,15 +146,17 @@ describe('creating a door agent', () => {
     expect(view.harness.version).toMatch(/^\d+\.\d+\.\d+$/)
   })
 
-  it('makes an OpenCode agent, and its page is told it has no tools and is not held to one room', async () => {
+  it('makes an OpenCode agent, and its page is told it has no tools unless its rules switch one on, and is not held to one room', async () => {
     expect(await create('oc-one', 'opencode')).toMatchObject({ status: 201, json: { id: 'h_oc_one', name: 'oc-one', runtime: 'opencode' } })
     const list = (await call('./route.ts', 'GET', undefined)).json
     expect(list).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'h_oc_one', runtime: 'opencode', status: 'stopped' })]))
     const view = (await call('./[id]/door/route.ts', 'GET', 'h_oc_one')).json
     expect(view.harness).toMatchObject({ runtime: 'opencode', label: 'OpenCode', oneRoomOnly: false })
     expect(view.harness.version).toMatch(/^\d+\.\d+\.\d+$/)
-    expect(view.harness.limits).toContain('No tools: it reads the messages it is sent and answers in text.')
+    expect(view.harness.limits).toContain('No tools unless its rules switch one on: a shell, reading files and writing files, inside its sealed cell. Every shell command and every file write waits for an admin.')
     expect(view.record.rules.harness).toBe('opencode')
+    // The record it is made with switches none on.
+    expect('tools' in view.record.rules).toBe(false)
   })
 
   it('takes a one-line description with the name, and refuses one that is not a line', async () => {

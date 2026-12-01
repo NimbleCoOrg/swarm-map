@@ -45,7 +45,7 @@ four verbs: start it, send text, read text, veto a tool.
 |---|---|---|---|
 | Pi | passes every check it runs | yes, the default | |
 | Letta Code | passes every check it runs | yes | One memory per agent, so one room or one person per agent |
-| OpenCode | passes every check it runs | yes | Runs behind the ACP shim. From the launcher and the dashboard it is chat only, with no tools |
+| OpenCode | passes every check it runs | yes | Runs behind the ACP shim. Shell and file tools, with an admin's yes for every command and every write; no web or search |
 | Claude Agent SDK | passes every check it runs | no | Test rig only; no launcher yet |
 
 The suite is harness-neutral: the same checks run against each shim, first as processes on one
@@ -57,11 +57,12 @@ harness has. Pinned versions, and which checks ran or did not, are in `conforman
 - **Discord only.** One agent can sit in several channels, each with its own rules: who is heard,
   whether a mention is needed, which tools are allowed. A channel can be open to anyone, and then
   it loses the shell and file tools.
-- **Tools are off until the rules turn one on (Pi only).** Read files, write files and a shell run
-  inside the cell. Reading a web page and web search go through the door, also off by default.
-  A Letta Code or OpenCode agent is refused a config that turns a tool on.
-- **Approvals in the room (Pi only).** A tool set to `ask` posts the request in the channel. An admin
-  replies approve or deny, or reacts. No answer in time means no.
+- **Tools are off until the rules turn one on (Pi and OpenCode).** Read files, write files and a
+  shell run inside the cell. For OpenCode every shell command and every file write waits for an
+  admin. Reading a web page and web search go through the door, also off by default, for Pi only.
+  A Letta Code agent is refused a config that turns a tool on.
+- **Approvals in the room (Pi and OpenCode).** A tool set to `ask` posts the request in the channel.
+  An admin replies approve or deny, or reacts. No answer in time means no.
 - **A monthly budget that refuses** model calls once it is spent.
 - **Receipts.** Every decision the door makes is logged and shown on the agent's page.
 - **Persona and notes.** A persona document, and per-room notes kept by the door that survive a
