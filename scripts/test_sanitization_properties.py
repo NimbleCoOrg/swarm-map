@@ -13,7 +13,9 @@ prose, CRLF, UTF-16/32, BOMs, latin-1, NUL-prefixed binaries, large files, odd
 file names), write it to a real file and run the gate's ``main()`` on it.
 Properties:
   * clean filler alone passes;
-  * filler + a planted secret fails with exit 1.
+  * filler + a planted secret fails with exit 1;
+  * a config change that only adds a contact-shaped value to the allowlist
+    passes on the config file, and that value fails in every other file.
 
 Every fixture is assembled from fragments at run time and every body is random,
 so this file holds no literal sample of anything the gate detects (it is
@@ -343,4 +345,64 @@ def test_high_confidence_reported_inside_skip_path(fam, data):
     secret = data.draw(SECRETS[fam])
     cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"skip_paths": ["tests/"]}}
     rc, out = run_gate({"tests/fixture.txt": j(secret, "\n").encode()}, cfg)
+    assert rc == 1, out
+
+
+# ---------------------------------------------------------------- config self-allow
+
+_octet = st.integers(1, 223).filter(lambda a: a not in (10, 100, 127, 169, 172, 192, 198, 203))
+CONTACT_SHAPES = st.one_of(
+    SECRETS["email"],
+    st.tuples(_octet, st.integers(0, 255), st.integers(0, 255), st.integers(1, 254)).map(
+        lambda t: ".".join(map(str, t))),
+    st.integers(10**9, 10**12 - 1).map(lambda n: j("+", str(n))),
+)
+
+
+def run_config_pr(head_cfg, files, base_cfg):
+    """A checkout holding the change's config, judged by ``base_cfg`` from
+    outside the tree (what the reusable workflow does on pull_request)."""
+    root = tempfile.mkdtemp(prefix="sanprop-cfg-")
+    base = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    try:
+        json.dump(base_cfg, base)
+        base.close()
+        with open(os.path.join(root, cs.CONFIG_NAME), "w", encoding="utf-8") as fh:
+            json.dump(head_cfg, fh, indent=2)
+        for rel, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            with open(os.path.join(root, rel), "wb") as fh:
+                fh.write(data)
+        os.environ["SANITIZE_CONFIG"] = base.name
+        results = {}
+        for rel in (cs.CONFIG_NAME, *files):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                results[rel] = (cs.main([rel, "--deterministic-only"], root=root), out.getvalue())
+        return results
+    finally:
+        os.environ.pop("SANITIZE_CONFIG", None)
+        os.unlink(base.name)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@given(CONTACT_SHAPES, st.sampled_from(["plain", "alone-line", "json", "yaml-dq", "backticks"]),
+       st.sampled_from(["docs/note.md", "src/app.py", "sub/sanitize.config.json", "x.json"]))
+def test_config_change_adding_a_contact_value_passes_only_on_the_config(value, wrap, rel):
+    base_cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"allow_substrings": []}}
+    head_cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"allow_substrings": [value]}}
+    res = run_config_pr(head_cfg, {rel: WRAPS[wrap](value).encode()}, base_cfg)
+    rc, out = res[cs.CONFIG_NAME]
+    assert rc == 0, out
+    assert "::warning" in out and value[:6] in out
+    rc, out = res[rel]
+    assert rc == 1, out
+
+
+@given(st.sampled_from(sorted(set(FAMILIES) - {"email"})).flatmap(lambda f: SECRETS[f]))
+def test_config_change_adding_a_credential_still_fails_on_the_config(secret):
+    """Sentinel for the property above: only contact shapes are self-allowed."""
+    base_cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"allow_substrings": []}}
+    head_cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"allow_substrings": [secret]}}
+    rc, out = run_config_pr(head_cfg, {}, base_cfg)[cs.CONFIG_NAME]
     assert rc == 1, out

@@ -1764,3 +1764,202 @@ def test_timeout_fails_closed_naming_the_file(tmp_path, monkeypatch, capsys, exc
     assert "failing closed" in out
     assert "ModelTimeout" in out
     assert "hermes-skill/SKILL.md" in out
+
+
+# ---- a config PR adding its own allowlist entry ------------------------------
+#
+# On pull_request the workflow judges with the BASE config (SANITIZE_CONFIG)
+# while the PR's own sanitize.config.json sits in the tree and is scanned as a
+# changed file. A new allow_substrings entry that is itself PII-shaped used to
+# hard-fail on the config file, so it could never be merged.
+
+NEW_ADDR = _F("15550001111", "@", "s.fakechat.io")        # a chat-id fixture read as an email
+OTHER_ADDR = _F("someone.else", "@", "realcorp.io")
+NEW_IP = _F("8.8.", "4.4")
+NEW_PHONE = _F("+1415", "5550100")
+CONN_STRING = _F("postgres://svc:", "s3cretpw9x@db.internal:5432")   # the whole detected value
+SSN_SHAPE = _F("123-45", "-6789")
+
+
+def _config_pr(tmp_path, monkeypatch, head_allow, base_allow=(), comments=None, extra=None):
+    """A checkout whose in-tree config is the PR's (HEAD) version, judged by a
+    BASE config held outside the tree, exactly as the reusable workflow does."""
+    root = tmp_path / "repo"
+    root.mkdir(parents=True)
+    head = {"sensitive_prefixes": ["docs/"],
+            "deterministic": {"allow_substrings": list(head_allow), **(comments or {})},
+            **(extra or {})}
+    (root / "sanitize.config.json").write_text(json.dumps(head, indent=2))
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"sensitive_prefixes": ["docs/"],
+                                "deterministic": {"allow_substrings": list(base_allow)}}))
+    monkeypatch.setenv("SANITIZE_CONFIG", str(base))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    return str(root)
+
+
+def _scan(root, *files):
+    return cs.main(["--deterministic-only", *files], root=root)
+
+
+@pytest.mark.parametrize("value", [NEW_ADDR, NEW_IP, NEW_PHONE])
+def test_config_pr_may_add_its_own_pii_shaped_allow_entry(tmp_path, monkeypatch, capsys, value):
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[value])
+    assert _scan(root, "sanitize.config.json") == 0
+    out = capsys.readouterr().out
+    assert "::warning" in out and "maintainer" in out
+    assert "SECRET/PII" not in out
+
+
+def test_new_allow_entries_are_listed_masked_one_line_each(tmp_path, monkeypatch, capsys):
+    old = _F("old.fixture", "@", "legacycorp.io")
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[old, NEW_ADDR, NEW_IP],
+                      base_allow=[old])
+    assert _scan(root, "sanitize.config.json") == 0
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if ln.startswith("  + ")]
+    assert len(lines) == 2, out
+    assert any(NEW_ADDR[:6] + "…" in ln for ln in lines)       # masked as SECRET/PII lines are
+    assert any(NEW_IP in ln for ln in lines)                   # under 12 chars: shown whole
+    assert NEW_ADDR not in out                                 # never printed in full
+    assert old[:6] not in out                                  # already in base: no line
+    assert out.count("::warning") == 1
+    assert NEW_ADDR[:6] not in [ln for ln in out.splitlines() if "::warning" in ln][0]
+
+
+def test_unchanged_allowlist_prints_no_warning(tmp_path, monkeypatch, capsys):
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR], base_allow=[NEW_ADDR])
+    assert _scan(root, "sanitize.config.json") == 0
+    out = capsys.readouterr().out
+    assert "::warning" not in out and "ALLOWLIST" not in out
+
+
+def test_self_allowed_value_still_fails_in_any_other_file(tmp_path, monkeypatch, capsys):
+    """The base config judges everything but the config file itself."""
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR])
+    _write(root, "docs/x.md", f"chat id {NEW_ADDR}")
+    _write(root, "sub/sanitize.config.json",
+           json.dumps({"deterministic": {"allow_substrings": [NEW_ADDR]}}))
+    assert _scan(root, "docs/x.md") == 1
+    assert _scan(root, "sub/sanitize.config.json") == 1        # only the repo-root config
+    assert _scan(root, "sanitize.config.json", "docs/x.md") == 1
+    out = capsys.readouterr().out
+    assert "SECRET/PII docs/x.md" in out
+    assert "SECRET/PII sanitize.config.json" not in out
+
+
+def test_pii_in_the_config_that_is_not_an_allow_entry_still_fails(tmp_path, monkeypatch, capsys):
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR],
+                      comments={"$comment_allow": f"ask {OTHER_ADDR} about this one"})
+    assert _scan(root, "sanitize.config.json") == 1
+    assert "SECRET/PII sanitize.config.json" in capsys.readouterr().out
+    # … and in a key that is not the allowlist at all, with no entry anywhere.
+    root2 = _config_pr(tmp_path / "b", monkeypatch, head_allow=[],
+                       extra={"package_name": OTHER_ADDR})
+    assert _scan(root2, "sanitize.config.json") == 1
+
+
+def test_comment_may_repeat_an_allow_entry_verbatim(tmp_path, monkeypatch):
+    """The value is already in the file as the entry; the same exact-match rule
+    covers a comment that says why it is not real. Nothing new is disclosed."""
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR],
+                      comments={"$comment_allow": f"{NEW_ADDR} is an upstream chat fixture."})
+    assert _scan(root, "sanitize.config.json") == 0
+
+
+@pytest.mark.parametrize("near_miss", [
+    NEW_ADDR + "x",                 # the entry is a prefix of the detected value
+    "zz" + NEW_ADDR,                # … a suffix of it
+    NEW_ADDR.split("@")[0][3:] + "@" + NEW_ADDR.split("@")[1],   # … or contains it
+    NEW_ADDR.upper(),               # exact means byte-for-byte
+])
+def test_partial_match_of_an_allow_entry_is_not_excused_in_the_config(
+        tmp_path, monkeypatch, capsys, near_miss):
+    """MUST-FAIL SENTINEL: if this passes with rc 0 the rule has become a
+    substring rule."""
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR],
+                      comments={"$comment_allow": f"see {near_miss} for context"})
+    assert _scan(root, "sanitize.config.json") == 1
+    assert "SECRET/PII sanitize.config.json" in capsys.readouterr().out
+
+
+def test_new_domain_or_network_entry_does_not_excuse_addresses_in_the_config(tmp_path, monkeypatch):
+    """Only the exact form applies to the config file; the wider domain and /24
+    forms of a NEW entry take effect after merge, like every other config change."""
+    dom = _F("@", "newcorp.io")
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[dom, "8.8.4."],
+                      comments={"$comment_allow": "harmless words"})
+    assert _scan(root, "sanitize.config.json") == 0            # the entries match no detector
+    root2 = _config_pr(tmp_path / "b", monkeypatch, head_allow=[dom],
+                       comments={"$comment_allow": _F("bob", dom)})
+    assert _scan(root2, "sanitize.config.json") == 1
+
+
+@pytest.mark.parametrize("value,label", [
+    (GH_PAT_P, "github-token"),
+    (CONN_STRING, "connection-string-credentials"),
+    (SSN_SHAPE, "ssn"),
+])
+def test_credential_shaped_allow_entry_is_not_self_allowed(tmp_path, monkeypatch, capsys, value, label):
+    """Unchanged behaviour: a token, key, connection string or national id
+    added to the allowlist still hard-fails on the config file under the base
+    config. Only contact and address shapes are self-allowed."""
+    assert label not in cs.SELF_ALLOW_LABELS
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[value])
+    assert _scan(root, "sanitize.config.json") == 1
+    out = capsys.readouterr().out
+    assert f"- {label}:" in out
+    assert "::warning" in out                                  # the new entry is still surfaced
+
+
+def test_self_allow_covers_no_credential_detector():
+    assert cs.SELF_ALLOW_LABELS == {"email", "us-phone", "intl-phone", "ipv4"}
+    assert not cs.SELF_ALLOW_LABELS & cs.HIGH_CONFIDENCE_LABELS
+    gates = {label: gate for label, _, gate in cs._DETERMINISTIC_PATTERNS}
+    assert all(gates[label] in ("pii", "ipv4") for label in cs.SELF_ALLOW_LABELS)
+
+
+def test_a_real_secret_beside_a_self_allowed_entry_still_fails(tmp_path, monkeypatch, capsys):
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR],
+                      comments={"$comment_allow": f"token {GH_PAT_P}"})
+    assert _scan(root, "sanitize.config.json") == 1
+    out = capsys.readouterr().out
+    assert "github-token" in out and "- email:" not in out
+
+
+def test_an_invalid_head_config_self_allows_nothing(tmp_path, monkeypatch):
+    """A config the gate would reject (here: scope narrowed) earns no trust."""
+    root = _config_pr(tmp_path, monkeypatch, head_allow=[NEW_ADDR])
+    p = os.path.join(root, "sanitize.config.json")
+    with open(p) as fh:
+        head = json.load(fh)
+    head["deterministic"]["scope"] = "sensitive"
+    with open(p, "w") as fh:
+        json.dump(head, fh)
+    assert _scan(root, "sanitize.config.json") == 1
+    with open(p, "w") as fh:
+        fh.write('{"deterministic": {"allow_substrings": ["' + NEW_ADDR + '"]')   # truncated JSON
+    assert _scan(root, "sanitize.config.json") == 1
+
+
+def test_config_pr_self_allow_in_diff_mode(tmp_path, monkeypatch, capsys):
+    """End to end through git, the way the workflow runs it."""
+    git = _git_repo(tmp_path)
+    cfg = {"sensitive_prefixes": ["docs/"], "deterministic": {"allow_substrings": []}}
+    _write(str(tmp_path), "sanitize.config.json", json.dumps(cfg))
+    _write(str(tmp_path), "docs/a.md", "Generic methodology.")
+    git("add", "-A"); git("commit", "-qm", "base")
+    base = tmp_path.parent / (tmp_path.name + "-base.json")
+    base.write_text(json.dumps(cfg))
+    git("checkout", "-q", "-b", "feature")
+    cfg["deterministic"]["allow_substrings"] = [NEW_ADDR]
+    _write(str(tmp_path), "sanitize.config.json", json.dumps(cfg))
+    git("add", "-A"); git("commit", "-qm", "allow")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("SANITIZE_BASE_REF", "main")
+    monkeypatch.setenv("SANITIZE_CONFIG", str(base))
+    assert cs.main(["--diff", "--deterministic-only"], root=str(tmp_path)) == 0
+    assert "::warning" in capsys.readouterr().out
+    _write(str(tmp_path), "docs/a.md", f"reach {NEW_ADDR}")
+    git("add", "-A"); git("commit", "-qm", "use it")
+    assert cs.main(["--diff", "--deterministic-only"], root=str(tmp_path)) == 1

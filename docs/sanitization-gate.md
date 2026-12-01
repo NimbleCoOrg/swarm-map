@@ -37,7 +37,7 @@ each quietly missing a protection another still had.
 ```yaml
 jobs:
   sanitization:
-    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.0
+    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.1
     with:
       mode: pr          # pull_request runs; full-tree for schedule / dispatch / release audits
     secrets:
@@ -132,6 +132,39 @@ low-entropy placeholder or listed exactly in `allow_substrings`. Files named lik
 On `pull_request` the workflow scans with the **base commit's** config. A PR that
 changes `sanitize.config.json` gets a notice; the change applies after merge.
 
+## Adding an allowlist entry
+
+Add the exact detected value to `deterministic.allow_substrings`, and say in a
+`$comment` key of the same file why the value cannot be real. Open that as a
+pull request.
+
+The base config still judges every file in the pull request. One narrow rule
+applies to the repo-root `sanitize.config.json` and to no other file: a finding
+there passes when all three of these hold.
+
+- Its class is an email address, a phone number or an IPv4 address.
+- Its whole detected value equals an entry that the pull request adds to
+  `allow_substrings`. Equal means byte for byte. A longer value that contains
+  the entry fails, and so does a shorter one.
+- The config in the pull request is valid.
+
+A comment key may repeat the new entry verbatim, because the rule looks at the
+value and the file already holds it as the entry. Any other address or number
+in a comment fails as usual, so describe people and hosts in words.
+
+The rule never covers provider tokens, private keys, connection strings,
+credential assignments, national ID numbers or card numbers. A new entry of
+those kinds fails on the config file under the base config. The email-domain
+and /24 forms of a new entry excuse nothing until the change is merged.
+
+Every new entry prints one masked line under `ALLOWLIST` in the gate log, and
+the run carries a warning annotation asking a maintainer to review the entries.
+A green check on such a pull request means the rest of the diff is clean. It
+does not mean the entries are acceptable. That review is done by a person.
+
+Using the new entry in other files takes a second pull request, opened after
+the first one merges.
+
 ## Running it locally
 
 ```
@@ -176,6 +209,7 @@ In order of preference:
    detected value to `deterministic.allow_substrings` in `sanitize.config.json`,
    and say in that file's comment why the value is not real. Entries are exact
    matches, never substrings. Config changes made in a PR apply only after merge.
+   See "Adding an allowlist entry" above.
 
 What not to do: widen a pattern, disable a layer, or drop `--require-semantic` to
 get a green check. A gate that is edited until it passes is not a gate. If the
