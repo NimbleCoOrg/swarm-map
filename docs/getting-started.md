@@ -171,7 +171,7 @@ See [Migrating Existing Agents](migrating.md) for the full guide.
 Swarm Map can also run a second kind of agent, the door agent.
 A guard process outside the agent (the "door") holds the chat token, the model key, the rules, the receipts and the budget.
 The agent itself runs in a sealed Docker cell.
-Door agents use the Pi harness (the default) or Letta Code, and they live in Discord only.
+Door agents use the Pi harness (the default), Letta Code or OpenCode, and they live in Discord only.
 
 This path is newer and less proven than the Hermes path above.
 To try one, click **Add door agent** on the Harnesses page.

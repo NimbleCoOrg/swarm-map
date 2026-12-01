@@ -47,8 +47,8 @@ that the statement is still there, whole, and last. With real Pi in the cell, th
 system message was checked for the same thing.
 
 Limits: 8 KB of UTF-8. Line breaks are kept, tabs become two spaces, and any other control
-character is refused. The longest persona plus the statement still fits what Pi and Letta Code
-are handed (the prompt limit went from 4,000 to 16,000 characters).
+character is refused. The longest persona plus the statement still fits what Pi, Letta Code and
+OpenCode are handed (the prompt limit went from 4,000 to 16,000 characters).
 
 The default persona for a new agent is short and plain: a place in the channel, a warm and direct
 tone, short answers, saying what was checked, saying "I don't know" and who might, checking
@@ -152,6 +152,7 @@ Check M7 shows the first with the harness in the loop.
 |---|---|---|
 | Pi | Yes | Yes, with `memory_note` |
 | Letta Code | Yes | No. It is told so, and the dashboard can edit them. Its own `Memory` tool is never offered for notes. It keeps its one-room limit |
+| OpenCode | Yes, through the shared prompt | No. It is told so, and the dashboard can edit them. It has no `memory_note` tool |
 | Claude Agent SDK | Yes, through the shared prompt | No. It is not one of the launcher's harnesses |
 
 ### Turning them on
@@ -200,7 +201,7 @@ in the scratch folder is kept after a stop.
   the "wiped at a stop" promise in every approval request would no longer hold. In Pi's cell every
   conversation also shares one sessions folder. The notes do the job instead: small, checked,
   per room, and readable by a person.
-- **A memory tool for Letta Code and the Claude Agent SDK.** Neither shim carries a door tool yet.
+- **A memory tool for Letta Code, OpenCode and the Claude Agent SDK.** None of their shims carries a door tool yet.
 - **Per-person notes across rooms.** A person's note is kept in the room where they asked.
 - **Search over old conversations.**
 

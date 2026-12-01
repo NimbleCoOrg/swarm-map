@@ -171,7 +171,7 @@ Door agents already work this way: tools are off until the rules turn one on, th
 **Done when:** an agent on a second harness is created, configured and watched from the same dashboard as a Hermes agent, and every rule the UI shows is enforced by something.
 
 The design is in [`lab/primitives.md`](lab/primitives.md).
-Results per harness: [Pi](lab/pi-slice.md), [Pi in Discord](lab/pi-discord.md), [Letta Code](lab/letta-code.md), [Claude Agent SDK](lab/claude-sdk.md).
+Results per harness: [Pi](lab/pi-slice.md), [Pi in Discord](lab/pi-discord.md), [Letta Code](lab/letta-code.md), [Claude Agent SDK](lab/claude-sdk.md), [ACP and OpenCode](lab/acp.md).
 In the product: [the first door agent in the dashboard](lab/dashboard-slice.md).
 
 ### The door
@@ -182,7 +182,8 @@ A small guard process runs beside each agent. It owns chat in, chat out, model t
 - [x] Pi behind the door
 - [x] Letta Code behind the door
 - [x] Claude Agent SDK behind the door (test rig only)
-- [x] Door agents created, started, stopped and edited from the dashboard (Pi and Letta Code)
+- [x] OpenCode behind the door, through the ACP shim
+- [x] Door agents created, started, stopped and edited from the dashboard (Pi, Letta Code and OpenCode)
 - [x] Tools in the cell, off by default, with an admin's yes in the room for `ask`
 - [x] Web reading and search through the door, by allowlist or the open web
 - [x] Persona, and per-room notes that survive a restart

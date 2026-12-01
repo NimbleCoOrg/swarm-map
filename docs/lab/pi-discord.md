@@ -17,8 +17,9 @@ Every id on this page is a placeholder. Keep your config, your token and your ke
 - **A dry run comes first.** It checks the config, proves the cell is sealed and connects nothing.
 - **One command stops it.**
 - **Pi is the default harness, not the only one.** A config that says `"harness": "letta-code"`
-  puts Letta Code in the cell instead. Everything on this page holds for both, except where
-  [Letta Code in the cell](#letta-code-in-the-cell) says otherwise.
+  puts Letta Code in the cell instead, and `"harness": "opencode"` puts OpenCode there. Everything
+  on this page holds for all three, except where [Letta Code in the cell](#letta-code-in-the-cell)
+  or [OpenCode in the cell](#opencode-in-the-cell) says otherwise.
 
 ```
   Discord  <-->  door (your machine)  <-->  relay  <-->  cell: shim + Pi
@@ -109,7 +110,7 @@ server, the channel or a person and choose **Copy ID**.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `harness` | `"pi"` | Which harness sits in the cell: `"pi"` or `"letta-code"`. A config without it is a Pi config, as it always was |
+| `harness` | `"pi"` | Which harness sits in the cell: `"pi"`, `"letta-code"` or `"opencode"`. A config without it is a Pi config, as it always was |
 | `persona.name` | the `agentId` | What the agent calls itself. One line, up to 40 characters |
 | `persona.description` | empty | One line about what it is for, up to 600 characters. It cannot give the agent an ability |
 | `persona.document` | none | Who the agent is and how it talks, in Markdown, up to 8 KB. See [`persona-memory.md`](persona-memory.md) |
@@ -349,6 +350,40 @@ door, the relay, the rules and the receipts are the same code. What differs:
 
 What is and is not shown for Letta Code itself is in [`letta-code.md`](letta-code.md).
 
+## OpenCode in the cell
+
+Add one line to the config, and build its cell image once:
+
+```json
+{ "agentId": "my-agent", "harness": "opencode", "...": "the rest is the same" }
+```
+
+```bash
+node lib/lab/pi-discord/cli.ts build --harness opencode
+```
+
+The command, the other config keys, the two secret files and the state folder are the same. The
+door, the relay, the rules and the receipts are the same code. What differs:
+
+- **The cell image.** `smlabpd-cell:opencode-<version>-<source>`, built from the same Dockerfile
+  as the conformance rig's OpenCode cell. The rig image is shared with Pi.
+- **No tools.** A config that names OpenCode and sets `tools` to switch on a class, the web or
+  search is refused: tools are built for Pi only. OpenCode is started with every tool of its own
+  denied. It reads the messages it is sent and answers in text.
+- **Several channels.** OpenCode keeps no memory of its own, so `discord.channelIds` works as it
+  does for Pi: each channel is a conversation of its own, and all of them run in the one cell. There is no
+  [second cell](#two-cells), because no channel has fewer tools than another.
+- **Notes.** With `memory.notes` on, the agent is given a room's notes and told it cannot change
+  them. It has no `memory_note` tool.
+- **What the agent is told about itself.** The same text Pi gets, in place of OpenCode's own
+  introduction. OpenCode adds the model's name and a short `<env>` block after it: the working
+  folder, the platform and the date.
+- **The dry run** names the harness and its pinned version first, then its limits. Check S2 reads
+  "the shim, the gate and OpenCode cannot be changed from inside the cell".
+- **The pinned version.** The shim sends no prompt to an OpenCode that is not the pinned version.
+
+What the ACP shim does and does not hold for OpenCode is in [`acp.md`](acp.md).
+
 ## Where things are kept
 
 `~/.swarm-map-lab/<agentId>/` by default (`--state <folder>` or `SMLAB_STATE_DIR` to move it):
@@ -366,8 +401,8 @@ What is and is not shown for Letta Code itself is in [`letta-code.md`](letta-cod
    scripted model on loopback. So the gateway handshake, Discord's rate limits, Discord's handling
    of a repeated post and the provider's replies are shown only by running it for real.
 2. **`start` on the command line is covered in pieces.** The same code path runs end to end in
-   `pi-discord.docker.test.ts` through the library, and in `letta-code-discord.docker.test.ts`
-   with Letta Code in the cell. The command's own last steps (reading the two
+   `pi-discord.docker.test.ts` through the library, in `letta-code-discord.docker.test.ts`
+   with Letta Code in the cell, and in `opencode-discord.docker.test.ts` with OpenCode in the cell. The command's own last steps (reading the two
    files from your environment, Ctrl-C) are not run by a test.
 3. **The cell is shown sealed on one machine**, with the limits listed in the Pi slice. The relay
    is new: it is the one container with a route out, because it has to reach the door on your

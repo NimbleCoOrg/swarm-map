@@ -146,6 +146,17 @@ describe('creating a door agent', () => {
     expect(view.harness.version).toMatch(/^\d+\.\d+\.\d+$/)
   })
 
+  it('makes an OpenCode agent, and its page is told it has no tools and is not held to one room', async () => {
+    expect(await create('oc-one', 'opencode')).toMatchObject({ status: 201, json: { id: 'h_oc_one', name: 'oc-one', runtime: 'opencode' } })
+    const list = (await call('./route.ts', 'GET', undefined)).json
+    expect(list).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'h_oc_one', runtime: 'opencode', status: 'stopped' })]))
+    const view = (await call('./[id]/door/route.ts', 'GET', 'h_oc_one')).json
+    expect(view.harness).toMatchObject({ runtime: 'opencode', label: 'OpenCode', oneRoomOnly: false })
+    expect(view.harness.version).toMatch(/^\d+\.\d+\.\d+$/)
+    expect(view.harness.limits).toContain('No tools: it reads the messages it is sent and answers in text.')
+    expect(view.record.rules.harness).toBe('opencode')
+  })
+
   it('takes a one-line description with the name, and refuses one that is not a line', async () => {
     const made = await call('./door/route.ts', 'POST', undefined, { name: 'pi-one', description: 'Answers questions.' })
     expect(made.status).toBe(201)

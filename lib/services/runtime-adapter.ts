@@ -157,7 +157,7 @@ export interface RetiredHarnessRow {
 // through DoorRuntimeAdapter instead (lib/services/door-agents.ts).
 
 /** Runtime tags of agents that run behind a door. */
-export const DOOR_RUNTIMES = ['pi', 'letta-code'] as const
+export const DOOR_RUNTIMES = ['pi', 'letta-code', 'opencode'] as const
 export type DoorRuntime = (typeof DOOR_RUNTIMES)[number]
 
 export function isDoorRuntime(runtime: unknown): runtime is DoorRuntime {

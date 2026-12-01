@@ -28,7 +28,7 @@
  * read-only on every route; the one exception is DELETE /api/harnesses/:id,
  * which forgets the row.
  *
- * A door agent (a stored row with runtime `pi` or `letta-code`) is checked the
+ * A door agent (a stored row with runtime `pi`, `letta-code` or `opencode`) is checked the
  * same way, on every method, reads included. A route either serves door
  * agents (SERVES_DOOR), and then it works through DoorAgentService and never
  * through HarnessService, or it answers 409 and calls nothing. So no route

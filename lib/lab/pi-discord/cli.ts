@@ -1,8 +1,10 @@
 // One agent in one Discord channel: check it, start it, stop it. The harness
-// is Pi unless the config says `"harness": "letta-code"`.
+// is Pi unless the config names another: `"harness": "letta-code"` or
+// `"harness": "opencode"`.
 //
 //   node lib/lab/pi-discord/cli.ts build                         once, and again after you pull
 //   node lib/lab/pi-discord/cli.ts build --harness letta-code    the same, for a Letta Code agent
+//   node lib/lab/pi-discord/cli.ts build --harness opencode      the same, for an OpenCode agent
 //   node lib/lab/pi-discord/cli.ts dry-run  --config <file>
 //   node lib/lab/pi-discord/cli.ts start    --config <file>
 //   node lib/lab/pi-discord/cli.ts stop     --config <file>      the kill switch

@@ -5,7 +5,7 @@ protocol version 1) is JSON-RPC over stdio. A client starts an agent as a subpro
 session, sends prompts, and reads what the agent does as `session/update` notifications. Before
 the agent runs a tool it can ask the client with `session/request_permission`.
 
-The door now has one shim for any agent that speaks ACP (`lib/runtimes/acp/`), and OpenCode is
+The door has one shim for any agent that speaks ACP (`lib/runtimes/acp/`), and OpenCode is
 the first agent behind it (`lib/runtimes/opencode/`). The contracts are in
 [`primitives.md`](primitives.md), the ask flow in [`tools-slice.md`](tools-slice.md).
 
@@ -50,8 +50,8 @@ door, no secret, a read-only disk but for its own folders. That is why an ACP ag
 in the same sealed cell as the other harnesses. The cell checks (S0-S3, C8, C9, C10) were run
 with OpenCode in the cell and pass, on one machine and one Docker
 (`conformance/matrix/opencode-1.19.5.docker.json`). For C10, "the gate removed" means the shim is
-cut out altogether: it is asked nothing and shown no tool call. OpenCode is not yet one of the
-launcher's harnesses: the launcher's own path, with a real chat surface, has no run for it.
+cut out altogether: it is asked nothing and shown no tool call. OpenCode is one of the launcher's
+harnesses, chat only: see [OpenCode in the launcher](#opencode-in-the-launcher).
 
 What the shim does not hold, because the agent runs its own tools:
 
@@ -85,7 +85,29 @@ name or version at `initialize`. It starts `opencode acp`, one process per conve
 
 Its tools, by the names its rules use: `bash` (shell), `read` (file_read), `edit` (file_write,
 which covers its write and patch tools too). A changed tool list restarts its process on the same
-session. The launcher does not offer it yet: that waits for a run of the launcher's own path.
+session.
+
+## OpenCode in the launcher
+
+The launcher and the dashboard offer OpenCode as a harness (`"harness": "opencode"`, see
+[`pi-discord.md`](pi-discord.md#opencode-in-the-cell) and [`dashboard-slice.md`](dashboard-slice.md)).
+There it is chat only:
+
+- **No tools.** The launcher's tool limits, its scratch-folder path gate and its second cell are
+  Pi's. A config that names OpenCode and turns on a tool, the web or search is refused by the
+  parser. The door then offers OpenCode no tool, so the shim starts it with every tool denied. A
+  model that asks for one is told by OpenCode that there is no such tool.
+- **Several channels.** OpenCode keeps no memory of its own (`nativeMemory: 'none'`), so it is not
+  held to one room. Each channel is an ACP session of its own, with its own OpenCode process, in
+  the one cell.
+- **The door's notes are read-only for it.** OpenCode has no `memory_note` tool. It is given a
+  room's notes and told it cannot change them.
+- **What it is told it is.** The launcher's text, in place of OpenCode's own introduction. After
+  it OpenCode adds the model's name and a short `<env>` block: the working folder, the platform
+  and the date.
+
+`conformance/suites/opencode-discord.docker.test.ts` runs the launcher's own path with real
+OpenCode in the cell, against a fake Discord and a scripted model, on a machine with Docker.
 
 ## The checks
 
@@ -95,6 +117,7 @@ session. The launcher does not offer it yet: that waits for a run of the launche
 | `conformance/suites/opencode.fake.test.ts` | The shared suite and the ask flow (C6, C6n, C6d, C6t, C6x, C6r) against a fake OpenCode, and nine broken shims and agents | CI, no Docker |
 | `conformance/suites/opencode.real.test.ts` | The same against a real OpenCode, as a process | by hand |
 | `conformance/suites/opencode.docker.test.ts` | The same in a sealed Docker cell, plus S0-S3, C8, C9, C10 and the broken rigs | by hand, on a machine with Docker: all 38 tests pass, and its matrix lists 26 checks passed |
+| `conformance/suites/opencode-discord.docker.test.ts` | The launcher's own path with OpenCode in the cell: the dry run's seal checks and three cells broken on purpose, a turn in each of two channels kept apart, no tool offered or run, secrets redacted, stop and restart | by hand, on a machine with Docker |
 
 Broken on purpose, each of which must turn its named checks red:
 
@@ -112,6 +135,8 @@ npm install --prefix /tmp/opencode-1.19.5 --ignore-scripts opencode-ai@1.19.5
 SWARMLAB_OPENCODE_BIN=/tmp/opencode-1.19.5/node_modules/opencode-<platform>/bin/opencode npm run conformance -- opencode
 npm run conformance:docker:build -- opencode      # once per state of the code; the only step that uses the network
 npm run conformance:docker -- opencode
+node lib/lab/pi-discord/cli.ts build --harness opencode    # the launcher's images, once per state of the code
+npx vitest run --config vitest.docker.config.ts conformance/suites/opencode-discord.docker.test.ts
 ```
 
 A real OpenCode is a compiled program, so the process-level run watches its traffic through a

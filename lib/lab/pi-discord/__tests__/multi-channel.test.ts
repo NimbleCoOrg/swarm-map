@@ -171,6 +171,13 @@ describe('channel list: the config', () => {
     expect(refused(base({ channelIds: [IDS.home, IDS.other] }, { harness: 'letta-code' }))).toMatch(/discord\.channelIds: Letta Code keeps one memory/)
     parsed(base({ channelIds: [IDS.home] }, { harness: 'letta-code' }))
   })
+
+  it('takes more than one channel for OpenCode, which keeps no memory of its own, with the rooms Pi would get', () => {
+    const oc = parsed(base({ channelIds: [IDS.home, IDS.other], perChannel: { [IDS.other]: { anyoneInChannel: true } } }, { harness: 'opencode' }))
+    const pi = parsed(base({ channelIds: [IDS.home, IDS.other], perChannel: { [IDS.other]: { anyoneInChannel: true } } }))
+    expect(channelIdsOf(oc)).toEqual([IDS.home, IDS.other])
+    expect(policyFor(oc)).toEqual(policyFor(pi))
+  })
 })
 
 describe('two channels, end to end', () => {

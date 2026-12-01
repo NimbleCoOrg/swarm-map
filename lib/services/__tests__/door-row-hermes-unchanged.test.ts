@@ -30,6 +30,7 @@ const HERMES_ROWS = [
 const DOOR_ROWS = [
   { id: 'h_pi_one', name: 'pi-one', runtime: 'pi' },
   { id: 'h_lc_one', name: 'lc-one', runtime: 'letta-code' },
+  { id: 'h_oc_one', name: 'oc-one', runtime: 'opencode' },
 ]
 const UNKNOWN_ROW = { id: 'h_odd', name: 'odd', runtime: 'some-other-runtime' }
 
@@ -79,7 +80,9 @@ describe('HarnessService beside door agents', () => {
     storage.write('harnesses.json', [...HERMES_ROWS, ...DOOR_ROWS])
     expect(service.get('h_pi_one')).toBeUndefined()
     expect(service.get('h_lc_one')).toBeUndefined()
-    expect(service.list().some((h) => h.runtime === 'pi' || h.runtime === 'letta-code')).toBe(false)
+    expect(service.get('h_oc_one')).toBeUndefined()
+    expect(service.list().map((h) => h.id).sort()).toEqual(['h_heron', 'h_legacy'])
+    expect(service.list().some((h) => h.runtime === 'pi' || h.runtime === 'letta-code' || h.runtime === 'opencode')).toBe(false)
   })
 
   it('does not change a door agent\'s row', () => {
