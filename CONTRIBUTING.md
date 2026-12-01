@@ -62,7 +62,7 @@ swarm-map/
 │   ├── surfaces/               # Per-surface permission registry
 │   ├── core/                   # Door agents: the rule engine (decide)
 │   ├── door/                   # Door agents: the guard process
-│   ├── runtimes/               # Door agents: harness shims (pi, letta-code, claude-sdk)
+│   ├── runtimes/               # Door agents: harness shims (pi, letta-code, claude-sdk, acp, opencode)
 │   ├── hooks/                  # React hooks
 │   ├── __tests__/              # Unit tests
 │   ├── types.ts                # Shared TypeScript types

@@ -10,6 +10,7 @@ import path from 'path'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import HarnessesPage from '@/app/(dashboard)/harnesses/page'
 import { LETTA_CODE_VERSION } from '@/lib/runtimes/letta-code/caps'
+import { OPENCODE_VERSION } from '@/lib/runtimes/opencode/caps'
 import { PI_VERSION } from '@/lib/runtimes/pi/caps'
 
 const nav = vi.hoisted(() => ({ push: vi.fn() }))
@@ -84,7 +85,7 @@ describe('the "Add door agent" form', () => {
     expect(within(dialog).getByRole('link', { name: /runbook/i, hidden: true })).toHaveAttribute('href', expect.stringContaining('docs/lab/pi-discord.md'))
     // And never asks for a secret.
     expect(dialog.querySelectorAll('input[type="password"]')).toHaveLength(0)
-    expect([...dialog.querySelectorAll('input')].map((i) => i.name)).toEqual(['name', 'runtime', 'runtime', 'description'])
+    expect([...dialog.querySelectorAll('input')].map((i) => i.name)).toEqual(['name', 'runtime', 'runtime', 'runtime', 'description'])
   })
 
   it('checks the name as it is typed, by the server\'s rule, and ties the reason to the field', async () => {
@@ -111,16 +112,23 @@ describe('the "Add door agent" form', () => {
     expect(described(dialog)).toMatch(/An agent named "pi-one" already exists/)
   })
 
-  it('offers Pi and Letta Code, each with its pinned version, and says plainly that Letta Code has one room only', async () => {
+  it('offers Pi, Letta Code and OpenCode, each with its pinned version, and says plainly that Letta Code has one room only', async () => {
     const dialog = await openDialog()
     const group = within(dialog).getByRole('radiogroup', { name: 'Harness', hidden: true })
-    const [pi, letta] = within(group).getAllByRole('radio', { hidden: true })
+    const radios = within(group).getAllByRole('radio', { hidden: true })
+    expect(radios).toHaveLength(3)
+    const [pi, letta, opencode] = radios
     expect(pi).toBeChecked()
     expect(pi.closest('label')).toHaveTextContent(`Pi ${PI_VERSION}`)
     expect(letta.closest('label')).toHaveTextContent(`Letta Code ${LETTA_CODE_VERSION}`)
     const limits = (radio: HTMLElement) => document.getElementById(radio.getAttribute('aria-describedby')!)!
     expect(limits(letta)).toHaveTextContent(/One room only\. It keeps one memory for the whole agent/)
     expect(limits(pi)).not.toHaveTextContent(/One room only/)
+    // OpenCode is its own choice, with its own version and limits: no tools, and not held to one room.
+    expect(opencode).toHaveAttribute('value', 'opencode')
+    expect(opencode.closest('label')).toHaveTextContent(`OpenCode ${OPENCODE_VERSION}`)
+    expect(limits(opencode)).toHaveTextContent(/No tools: it reads the messages it is sent and answers in text\./)
+    expect(limits(opencode)).not.toHaveTextContent(/One room only|unless its rules switch one on/)
     fireEvent.click(letta)
     expect(letta).toBeChecked()
     expect(pi).not.toBeChecked()
@@ -135,6 +143,16 @@ describe('the "Add door agent" form', () => {
     submit(dialog)
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith('/harnesses/h_garden_helper?tab=rules'))
     expect(sent).toEqual([{ url: '/api/harnesses/door', method: 'POST', body: { name: 'Garden Helper', runtime: 'letta-code', description: 'Answers questions about the garden.' } }])
+  })
+
+  it('sends OpenCode as the harness when it is the one picked', async () => {
+    answer = { status: 201, body: { id: 'h_garden_helper', name: 'garden-helper', runtime: 'opencode' } }
+    const dialog = await openDialog()
+    type(dialog, 'Garden Helper')
+    fireEvent.click(within(dialog).getByRole('radio', { name: /OpenCode/, hidden: true }))
+    submit(dialog)
+    await waitFor(() => expect(nav.push).toHaveBeenCalledWith('/harnesses/h_garden_helper?tab=rules'))
+    expect(sent).toEqual([{ url: '/api/harnesses/door', method: 'POST', body: { name: 'Garden Helper', runtime: 'opencode', description: '' } }])
   })
 
   it('sends nothing for a name that is refused, and puts the reader back on the field', async () => {

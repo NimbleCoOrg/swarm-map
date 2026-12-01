@@ -59,6 +59,7 @@ let answers: Record<string, unknown>
 const native = { prompt: vi.fn(), confirm: vi.fn(), alert: vi.fn() }
 const RUNNING = { state: 'running', pid: 1, startedAt: '2026-11-16T12:00:00.000Z', cellSealed: true, sealCheckedAt: '2026-11-16T11:59:00.000Z', rulesInForce: true, startedBy: 'page' }
 const LETTA = { runtime: 'letta-code', label: 'Letta Code', version: '0.34.60', oneRoomOnly: true, limits: ['One room only. It keeps one memory for the whole agent, so it is given its one channel and no other for as long as its door runs.', 'No tools: it reads the messages it is sent and answers in text.', 'No direct messages.'] }
+const OPENCODE = { runtime: 'opencode', label: 'OpenCode', version: '1.19.5', oneRoomOnly: false, limits: ['It keeps no memory of its own. It remembers a conversation only until it is restarted.', 'No tools: it reads the messages it is sent and answers in text.', 'No direct messages.'] }
 
 beforeEach(() => {
   nav.push.mockReset()
@@ -541,6 +542,44 @@ describe('a Letta Code agent behind a door', () => {
     // No note at all beside the channel: not the one-room note, and not some other limit dressed as it.
     expect(document.querySelector('input[name="discord.channelId"]')).not.toHaveAttribute('aria-describedby')
     expect(document.querySelector('input[name="discord.channelId"]')!.closest('div')!.querySelectorAll('p')).toHaveLength(0)
+  })
+})
+
+describe('an OpenCode agent behind a door', () => {
+  beforeEach(() => { current = view({ harness: OPENCODE, record: { ...view().record, runtime: 'opencode' } }) })
+
+  it('has its Tools card switched off, and says tools are built for the other harness', async () => {
+    await openPage()
+    await openTab('Rules')
+    const card = await screen.findByTestId('door-tools-card')
+    expect(((within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => !el.name.startsWith('tools.web.'))).map((el) => [el.value, el.disabled])).toEqual([['never', true], ['never', true], ['never', true]])
+    expect((within(card).getAllByRole('combobox') as HTMLSelectElement[]).filter((el) => el.name.startsWith('tools.web.')).every((el) => el.disabled)).toBe(true)
+    expect(within(card).getByRole('note')).toHaveTextContent('Tools are built for Pi only')
+  })
+
+  it('shows its harness in the badge and on the Overview', async () => {
+    const original = ROW.runtime
+    ROW.runtime = 'opencode'
+    try {
+      await openPage()
+      expect(screen.getByText('OpenCode · door')).toBeInTheDocument()
+      expect(screen.getByText('Harness').parentElement).toHaveTextContent('OpenCode 1.19.5, pinned')
+      expect(screen.getByText(/No tools: it reads the messages it is sent/)).toBeInTheDocument()
+    } finally { ROW.runtime = original }
+  })
+
+  it('is offered more channels, and is not said to have one room only', async () => {
+    await openPage()
+    await openTab('Rules')
+    expect(await screen.findByRole('button', { name: 'Add a channel' })).toBeInTheDocument()
+    expect(screen.queryByText(/One room only/)).toBeNull()
+    expect(document.querySelector('input[name="discord.channelId"]')).not.toHaveAttribute('aria-describedby')
+  })
+
+  it('is told its notes are the door\'s to change, not its own', async () => {
+    await openPage()
+    await openTab('Rules')
+    expect(await screen.findByText(/OpenCode cannot change them; you can, on the Memory tab/)).toBeInTheDocument()
   })
 })
 

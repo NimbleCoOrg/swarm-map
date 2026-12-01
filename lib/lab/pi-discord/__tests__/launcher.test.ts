@@ -13,7 +13,7 @@ import { decide } from '../../../core/decide.ts'
 import { CELL_ENV, launcherImages, networksWritten, renderCell, sealProblems, type CellOptions } from '../cell.ts'
 import { approvalSecondsOf, botsLine, turnSecondsOf, parseConfig, policyFor, systemPromptFor, toolModes, toolsLine } from '../config.ts'
 import { DEFAULT_COMMANDS } from '../../../core/tools/command-policy.ts'
-import { harnessFacts } from '../harnesses.ts'
+import { harnessFacts, LAUNCHER_HARNESSES } from '../harnesses.ts'
 import { prepareStateDir, REPO_ROOT } from '../launch.ts'
 import { readSecretFile, secretFileProblem } from '../secrets.ts'
 
@@ -244,6 +244,11 @@ describe('pi-discord config', () => {
     // What each harness is said to be able to do matches: the default one may be given tools, the other may not.
     expect(harnessFacts('pi').limits.join('\n')).toContain('No tools unless its rules switch one on')
     expect(harnessFacts('letta-code').limits.join('\n')).toContain('No tools: it reads the messages it is sent and answers in text.')
+    // The same holds for every harness but the default one.
+    for (const harness of LAUNCHER_HARNESSES.filter((h) => h !== 'pi')) {
+      expect(parseConfig({ ...good(), harness, tools: { enabled: ['shell'] } }).errors, harness).toEqual(['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is'])
+      expect(harnessFacts(harness).limits.join('\n'), harness).toContain('No tools: it reads the messages it is sent and answers in text.')
+    }
   })
 
   it('an agent with tools is told which it has, where they work, which wait for an admin, and what it still cannot do', () => {
@@ -625,5 +630,6 @@ describe('pi-discord config: web through the door', () => {
 
   it('the web tool is built for Pi only', () => {
     expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'letta-code' }).errors.join(' ')).toContain('tools are built for')
+    expect(parseConfig({ ...(web(['en.wikipedia.org']) as object), harness: 'opencode' }).errors.join(' ')).toContain('tools are built for')
   })
 })

@@ -24,7 +24,7 @@ It holds the chat token, the model key, the rules, the receipts and the budget.
 The agent runs in a sealed Docker cell with no token, no real key and no network route except the door.
 The agent is never asked to enforce a rule, so a harness that ignores one changes nothing.
 
-- **Harnesses.** Pi (the default), Letta Code and the Claude Agent SDK run the same harness-neutral conformance suite and pass every check they run. Some checks do not run for every harness; see `conformance/matrix/`. The dashboard creates Pi and Letta Code agents. The Claude Agent SDK runs from the test rig only.
+- **Harnesses.** Pi (the default), Letta Code, OpenCode and the Claude Agent SDK run the same harness-neutral conformance suite and pass every check they run. Some checks do not run for every harness; see `conformance/matrix/`. The dashboard creates Pi, Letta Code and OpenCode agents. Tools are for Pi agents only. The Claude Agent SDK runs from the test rig only.
 - **Discord rooms.** One agent can sit in several channels. Each channel can have its own rules: who is heard, whether a mention is needed, which tools are allowed.
 - **Approvals in the room (Pi only).** A tool set to `ask` posts the request in the channel. An admin replies approve or deny, or reacts. No answer in time means no.
 - **Budget that stops.** A monthly cap per agent. When it is spent, model calls are refused.
@@ -129,7 +129,7 @@ Calls need the `hsm_session` cookie from `POST /api/auth/login` with `{ "token":
 | `POST` | `/api/cascades/:name/apply` | Apply a cascade to an agent (`{ harnessId, restart? }`). Refuses with 400, and writes nothing, if the agent lacks a provider's key |
 | `POST` | `/api/harnesses/:id/artifacts/sync` | Install or update the base package, add-only (`{ dryRun?, force?, surface?, packs?, assignKeys?, includeVision? }`) |
 | `GET` | `/api/harnesses/:id/base-package/drift` | Report drift from the base package. Changes nothing |
-| `POST` | `/api/harnesses/door` | Create a draft door agent (`{ name, runtime?, description? }`, `runtime` is `pi` or `letta-code`, default `pi`) |
+| `POST` | `/api/harnesses/door` | Create a draft door agent (`{ name, runtime?, description? }`, `runtime` is `pi`, `letta-code` or `opencode`, default `pi`) |
 | `GET` | `/api/harnesses/:id/door` | A door agent's rules, status, usage and supervisor command |
 | `PUT` | `/api/harnesses/:id/door/rules` | Save a door agent's rules and apply them |
 | `GET` | `/api/harnesses/:id/door/receipts` | A door agent's decision log, newest first |
@@ -163,7 +163,7 @@ Next.js 16 (App Router) and TypeScript, Tailwind CSS v4 with shadcn/ui, the Dock
 - [Platform Setup](docs/platforms.md): Signal, Telegram, Mattermost, Discord, Slack, Google Workspace
 - [Surface Permissions](docs/surface-permissions.md): who an agent hears on each platform
 - [Image vs Swarm Map boundary](docs/architecture/image-vs-hsm-boundary.md): what belongs in the Docker image and what Swarm Map installs
-- [Door agents in the lab](docs/lab/primitives.md): the design, and the [Pi](docs/lab/pi-slice.md), [Letta Code](docs/lab/letta-code.md) and [Claude Agent SDK](docs/lab/claude-sdk.md) results
+- [Door agents in the lab](docs/lab/primitives.md): the design, and the [Pi](docs/lab/pi-slice.md), [Letta Code](docs/lab/letta-code.md), [Claude Agent SDK](docs/lab/claude-sdk.md) and [OpenCode](docs/lab/acp.md) results
 - [Sanitization gate](docs/sanitization-gate.md): the check that keeps deployment details out of this repo
 - [Roadmap](docs/ROADMAP.md)
 - [Contributing](CONTRIBUTING.md)

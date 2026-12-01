@@ -24,7 +24,7 @@ import type { Harness } from '@/lib/types'
  * through is the one that forgets the row (requireHarnessToRemove). The
  * lookup reads harnesses.json and nothing else.
  *
- * A door agent (runtime `pi`, `letta-code`) is such a row as far as Hermes is
+ * A door agent (runtime `pi`, `letta-code`, `opencode`) is such a row as far as Hermes is
  * concerned: requireHarness answers 409 for its id, so no Hermes route acts on
  * it. The routes that do serve door agents ask first, with doorAgentId (a
  * route that serves both kinds) or requireDoorAgent (a door-only route), and

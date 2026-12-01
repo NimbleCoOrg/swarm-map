@@ -94,6 +94,7 @@ describe('the second cell, as written', () => {
 
   it('is built for Pi only', () => {
     expect(() => renderCell({ ...options, harness: 'letta-code', tools: 'reduced' })).toThrow(/REFUSING TO RUN: F5/)
+    expect(() => renderCell({ ...options, harness: 'opencode', tools: 'reduced' })).toThrow(/REFUSING TO RUN: F5/)
   })
 })
 

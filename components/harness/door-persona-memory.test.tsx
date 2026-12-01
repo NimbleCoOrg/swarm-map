@@ -63,6 +63,8 @@ describe('the Memory card', () => {
     expect(spy).toHaveBeenLastCalledWith({ tools: { ...tools, keepScratch: true } })
     rerender(<DoorMemoryCard rules={RULES} harnessLabel="Letta Code" writes={false} onChange={spy} />)
     expect(screen.getByText(/Letta Code cannot change them; you can, on the Memory tab/)).toBeInTheDocument()
+    rerender(<DoorMemoryCard rules={RULES} harnessLabel="OpenCode" writes={false} onChange={spy} />)
+    expect(screen.getByText(/OpenCode cannot change them; you can, on the Memory tab/)).toBeInTheDocument()
   })
 })
 

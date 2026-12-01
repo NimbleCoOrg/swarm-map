@@ -312,6 +312,14 @@ matrix lists each of the ten tool checks as not run, with that reason. The launc
 config that names Letta Code and switches a tool on, and the dashboard's Tools card is switched
 off for such an agent.
 
+## OpenCode
+
+Not built in the launcher. The ACP shim can hold a call for the door and checks that a yes names
+the call ([`acp.md`](acp.md)), and the lab's tool checks run against it. The launcher's limits,
+its scratch-folder path gate and its second cell are Pi's, so the launcher refuses a config that
+names OpenCode and switches a tool on, and the dashboard's Tools card is switched off for such an
+agent.
+
 ## The Claude Agent SDK
 
 Not built here either, for the same reason: its shim ([`claude-sdk.md`](claude-sdk.md)) puts every
@@ -490,7 +498,7 @@ the hand-back, where every page and every result already passes.
   `discord.perChannel.<id>.tools` ([`pi-discord.md`](pi-discord.md)), and so was a memory tool,
   `memory_note` ([`persona-memory.md`](persona-memory.md)).
 - **Scanning pages for prompt injection** (see "Scanning what comes back"), a GitHub token, and web
-  for Letta Code or the Claude Agent SDK: like the other tools, the web tools are Pi's only.
+  for Letta Code, OpenCode or the Claude Agent SDK: like the other tools, the web tools are Pi's only.
 - **Limits in the rules record.** They are fixed numbers handed to the door and the cell at start.
 - **"Approve always".** Every call in `ask` mode needs its own yes.
 

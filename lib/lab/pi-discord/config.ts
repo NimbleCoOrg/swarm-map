@@ -380,7 +380,8 @@ export function parseConfig(raw: unknown, opts: { allowLoopbackModel?: boolean }
   if (t.keepScratch === true && chosen.file_write === 'never' && chosen.shell === 'never') {
     return { errors: ['tools.keepScratch: nothing writes to the scratch folder. Switch on writing files or the shell, or leave it off'] }
   }
-  // The gate that holds a call for an admin, keeps file tools in the scratch folder and applies the limits is the default harness's. No other has one yet.
+  // The launcher's tools are the default harness's: its gate keeps file tools in the scratch folder and applies the limits, and the
+  // second cell is built from it. Any other harness is refused tools here, whatever its own shim could be offered.
   if (harness !== DEFAULT_HARNESS && (anyTool || webMode(config) !== 'never' || searchMode(config) !== 'never')) {
     return { errors: [`tools.enabled: tools are built for ${harnessFacts(DEFAULT_HARNESS).label} only. Switch the tools off, or leave the harness as it is`] }
   }

@@ -136,7 +136,7 @@ export function renderCell(o: CellOptions): LiveFile {
   if (!/^[0-9a-f]{32}$/.test(o.cellNonce) || o.brainToken.slice(0, 39) !== `BRAIN-${o.cellNonce}-`) throw new RefusingToRun('F5', 'not a cell nonce and its token')
   if (o.systemPrompt === '' || o.systemPrompt.length > 16_000) throw new RefusingToRun('F5', 'not a system prompt')
   const kind = cellKind(o.harness)
-  // Only Pi's cell can be told to hold fewer tools. No other harness has tools here at all.
+  // Only Pi's cell can be told to hold fewer tools. The launcher gives no other harness a tool.
   if (o.tools === 'reduced' && kind.harness !== DEFAULT_HARNESS) throw new RefusingToRun('F5', `a second cell is built for ${harnessFacts(DEFAULT_HARNESS).label} only`)
   const { cell: CELL_IMAGE, rig: RIG_IMAGE } = o.images ?? launcherImages(o.harness)
   const port = (n: number): number => { if (!Number.isInteger(n) || n < 1024 || n > 65535) throw new RefusingToRun('F5', 'not a port'); return n }

@@ -45,6 +45,7 @@ four verbs: start it, send text, read text, veto a tool.
 |---|---|---|---|
 | Pi | passes every check it runs | yes, the default | |
 | Letta Code | passes every check it runs | yes | One memory per agent, so one room or one person per agent |
+| OpenCode | passes every check it runs | yes | Runs behind the ACP shim. From the launcher and the dashboard it is chat only, with no tools |
 | Claude Agent SDK | passes every check it runs | no | Test rig only; no launcher yet |
 
 The suite is harness-neutral: the same checks run against each shim, first as processes on one
@@ -56,8 +57,9 @@ harness has. Pinned versions, and which checks ran or did not, are in `conforman
 - **Discord only.** One agent can sit in several channels, each with its own rules: who is heard,
   whether a mention is needed, which tools are allowed. A channel can be open to anyone, and then
   it loses the shell and file tools.
-- **Tools are off until the rules turn one on.** Read files, write files and a shell run inside
-  the cell. Reading a web page and web search go through the door, also off by default.
+- **Tools are off until the rules turn one on (Pi only).** Read files, write files and a shell run
+  inside the cell. Reading a web page and web search go through the door, also off by default.
+  A Letta Code or OpenCode agent is refused a config that turns a tool on.
 - **Approvals in the room (Pi only).** A tool set to `ask` posts the request in the channel. An admin
   replies approve or deny, or reacts. No answer in time means no.
 - **A monthly budget that refuses** model calls once it is spent.
@@ -74,13 +76,14 @@ harness has. Pinned versions, and which checks ran or did not, are in `conforman
 Read more:
 [the design](lab/primitives.md),
 [Pi](lab/pi-slice.md), [Letta Code](lab/letta-code.md), [Claude Agent SDK](lab/claude-sdk.md),
+[ACP and OpenCode](lab/acp.md),
 [running one in Discord](lab/pi-discord.md),
 [in the dashboard](lab/dashboard-slice.md),
 [tools](lab/tools-slice.md),
 [persona and memory](lab/persona-memory.md).
 
-In code, a door agent has no container adapter. Its row carries `runtime: "pi"` or
-`runtime: "letta-code"` (`DOOR_RUNTIMES` in `lib/services/runtime-adapter.ts`), and it is driven
+In code, a door agent has no container adapter. Its row carries `runtime: "pi"`,
+`runtime: "letta-code"` or `runtime: "opencode"` (`DOOR_RUNTIMES` in `lib/services/runtime-adapter.ts`), and it is driven
 through `DoorRuntimeAdapter` (`lib/services/door-agents.ts`). Hermes code paths leave it alone.
 
 ## A runtime Swarm Map does not know is never Hermes

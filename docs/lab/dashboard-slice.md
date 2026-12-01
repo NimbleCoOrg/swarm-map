@@ -8,8 +8,8 @@ Every id on this page is a placeholder.
 
 ## In short
 
-- **A door agent is a fleet row.** It carries `runtime: "pi"` or `runtime: "letta-code"`, shows a
-  runtime badge that names the harness, and its status comes from the door: running or stopped,
+- **A door agent is a fleet row.** It carries `runtime: "pi"`, `runtime: "letta-code"` or
+  `runtime: "opencode"`, shows a runtime badge that names the harness, and its status comes from the door: running or stopped,
   and whether the cell was shown sealed.
 - **It is made from a small form.** A name, a harness and one line about what it is for. The
   name is checked while it is typed, by the rule the server uses. The new agent's page opens on
@@ -43,8 +43,8 @@ Everything for one agent lives in `<data dir>/door-agents/<id>/`:
 | `state/` | `receipts.jsonl`, `spend.json`, `run.json` | The door |
 
 The fleet's `harnesses.json` also keeps one row for the agent, `{ id, name, runtime }`, where
-`runtime` is `pi` or `letta-code`. That row reserves the name. Because Hermes code has no adapter
-for either tag, every Hermes path already
+`runtime` is `pi`, `letta-code` or `opencode`. That row reserves the name. Because Hermes code has
+no adapter for any of these tags, every Hermes path already
 leaves such a row alone: it is not listed as a Hermes agent, not matched to a container, and not
 changed. This slice reuses that guard and adds the door paths beside it.
 
@@ -107,7 +107,8 @@ runs the file as it was last written.
 ## The harness
 
 The record's `runtime` is the harness, fixed when the agent is made. The launcher's config is
-rendered with `"harness": "letta-code"` for a Letta Code agent and with no `harness` key for a
+rendered with `"harness": "letta-code"` for a Letta Code agent, `"harness": "opencode"` for an
+OpenCode agent, and with no `harness` key for a
 Pi agent, which is how the launcher has always read Pi: a Pi agent's `config.json` is written
 exactly as before. An edit of the rules cannot change the harness.
 
@@ -116,6 +117,10 @@ and shown in three places: the create form, the Overview, and for Letta Code bes
 field on the Rules tab. Letta Code keeps one memory for the whole agent, so it has one room
 only. The launcher's parser refuses a second channel for it, so a save that names one is refused,
 and the door holds the same rule (`mem.one-scope`).
+
+OpenCode keeps no memory of its own, so it can be given several channels, as Pi can. Tools are
+built for Pi only: for a Letta Code or OpenCode agent the Tools card is switched off, and a save
+that turns a tool on is refused. Neither can change the door's notes; the Memory tab can.
 
 ## Who started the door
 
@@ -202,12 +207,13 @@ HOME="$TRY_HOME" HSM_OPERATOR_TOKEN=try npx next dev --port 3947
 ```
 
 1. Open `http://localhost:3947/login` and sign in with `try`.
-2. **Harnesses**, then **Add door agent**. Give it a name, pick Pi or Letta Code, and add a line
+2. **Harnesses**, then **Add door agent**. Give it a name, pick Pi, Letta Code or OpenCode, and add a line
    about what it is for. Its page opens on the Rules tab.
 3. **Rules**: fill in the ids, the model and the two file paths, then **Save**. The Overview tab
    lists what is still missing.
 4. **Start**. It needs Docker and the launcher's two images
-   (`node lib/lab/pi-discord/cli.ts build`, with `--harness letta-code` for a Letta Code agent),
+   (`node lib/lab/pi-discord/cli.ts build`, with `--harness letta-code` for a Letta Code agent or
+   `--harness opencode` for an OpenCode agent),
    and the two secret files in place. The dry run takes
    a few seconds. If it does not end "ready to start", the page shows the checks that failed and
    nothing is started.
@@ -234,11 +240,12 @@ Added with [the tools slice](tools-slice.md).
   state folder. The launcher adapter is tested against a stand-in command that touches no Docker.
 - One real dry run was made by hand through the adapter, on one machine, and ended "ready to
   start". No test starts a real door, connects to Discord or calls a model.
-- A Letta Code agent made on the page is tested the same way: with a stubbed launcher. The
-  launcher itself is run end to end with Letta Code in the cell by
-  `conformance/suites/letta-code-discord.docker.test.ts`, against a fake Discord and a scripted
-  model, on a machine with Docker. No test joins the two: a Letta Code door started from the
-  page's Start button.
+- A Letta Code or OpenCode agent made on the page is tested the same way: with a stubbed
+  launcher. The launcher itself is run end to end with each in the cell by
+  `conformance/suites/letta-code-discord.docker.test.ts` and
+  `conformance/suites/opencode-discord.docker.test.ts`, against a fake Discord and a scripted
+  model, on a machine with Docker. No test joins the two: a Letta Code or OpenCode door started
+  from the page's Start button.
 - "A supervisor" is read from the door's parent process, and only pm2 is recognised. A door under
   another supervisor is shown as one Swarm Map has no note of starting, and Save starts it again
   as the page's own process.

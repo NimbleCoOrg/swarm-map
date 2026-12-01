@@ -8,6 +8,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { renderConfig, type DoorRulesRecord } from '../../../services/door-record.ts'
 import { lettaCodeSystemPromptProblem } from '../../../runtimes/letta-code/shim.ts'
+import { openCodeSystemPromptProblem } from '../../../runtimes/opencode/shim.ts'
 import { systemPromptProblem } from '../../../runtimes/pi/shim.ts'
 import { parseConfig, policyFor, systemPromptFor, type LabConfig } from '../config.ts'
 import { defaultPersona, PERSONA_DOC_MAX_BYTES } from '../persona.ts'
@@ -91,10 +92,11 @@ describe('the persona document', () => {
     expect(withDoc('\tindent\r\nnext\r').persona.document).toBe('indent\nnext')
   })
 
-  it('[U:persona] the longest persona still fits what Pi and Letta Code may be handed', () => {
+  it('[U:persona] the longest persona still fits what Pi, Letta Code and OpenCode may be handed', () => {
     const big = withDoc('w'.repeat(PERSONA_DOC_MAX_BYTES), { memory: { notes: true } })
     expect(systemPromptProblem(systemPromptFor(big), '/nonexistent-dir')).toBeUndefined()
     expect(lettaCodeSystemPromptProblem(systemPromptFor({ ...big, harness: 'letta-code', tools: undefined }))).toBeUndefined()
+    expect(openCodeSystemPromptProblem(systemPromptFor({ ...big, harness: 'opencode', tools: undefined }))).toBeUndefined()
   })
 
   it('[U:persona] the default persona is warm and plain, fits, and claims no ability', () => {

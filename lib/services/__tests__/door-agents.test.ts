@@ -195,6 +195,41 @@ describe('creating a door agent', () => {
     expect(svc.view('h_lc_one').problems.rules).toEqual([])
   })
 
+  it('makes an OpenCode agent: the row and the record carry the harness, and the config the launcher reads names it', async () => {
+    const record = svc.create('oc-one', 'opencode')
+    expect(record).toMatchObject({ id: 'h_oc_one', name: 'oc-one', runtime: 'opencode' })
+    expect(record.rules.harness).toBe('opencode')
+    expect(storage.read('harnesses.json', [])).toEqual([{ id: 'h_oc_one', name: 'oc-one', runtime: 'opencode' }])
+    expect(svc.row('h_oc_one')).toMatchObject({ runtime: 'opencode', status: 'stopped' })
+    await svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one' }, secrets, version: 1 })
+    const config = JSON.parse(fs.readFileSync(paths('h_oc_one').config, 'utf8'))
+    expect(config).toMatchObject({ agentId: 'oc-one', harness: 'opencode' })
+    expect(parseConfig(config).errors).toEqual([])
+    expect(svc.view('h_oc_one').problems.rules).toEqual([])
+  })
+
+  it('an OpenCode agent is refused tools when its rules are saved, and what was stored is unchanged', async () => {
+    svc.create('oc-one', 'opencode')
+    await svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one' }, secrets, version: 1 })
+    const stored = fs.readFileSync(paths('h_oc_one').config, 'utf8')
+    for (const tools of [{ enabled: ['shell'], mode: {}, approvalSeconds: 120 }, { enabled: [], mode: {}, approvalSeconds: 120, web: { allow: ['example.org'] } }]) {
+      const refused = await refusal(() => svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one', tools }, secrets, version: 2 }))
+      expect(refused.status).toBe(422)
+      expect(refused.details).toEqual(['tools.enabled: tools are built for Pi only. Switch the tools off, or leave the harness as it is'])
+    }
+    expect(fs.readFileSync(paths('h_oc_one').config, 'utf8')).toBe(stored)
+    expect('tools' in JSON.parse(stored)).toBe(false)
+  })
+
+  it('an OpenCode agent may be given a second channel, which a Letta Code agent may not', async () => {
+    const two = { ...RULES.discord, channelIds: [RULES.discord.channelId, '710000000000000002'] }
+    svc.create('oc-one', 'opencode')
+    await svc.saveRules('h_oc_one', { rules: { ...RULES, agentId: 'oc-one', discord: two }, secrets, version: 1 })
+    expect(JSON.parse(fs.readFileSync(paths('h_oc_one').config, 'utf8')).discord.channelIds).toEqual(two.channelIds)
+    svc.create('lc-one', 'letta-code')
+    expect((await refusal(() => svc.saveRules('h_lc_one', { rules: { ...RULES, agentId: 'lc-one', discord: two }, secrets, version: 1 }))).details?.join('\n')).toMatch(/Letta Code keeps one memory/)
+  })
+
   it('a Pi agent\'s config is written exactly as it was before the harness was a setting: no harness key', async () => {
     await filled()
     const config = JSON.parse(fs.readFileSync(paths().config, 'utf8'))
@@ -231,6 +266,11 @@ describe('what the page is told about the harness and who started the door', () 
     const lc = svc.view('h_lc_one').harness
     expect(lc).toMatchObject({ runtime: 'letta-code', label: 'Letta Code', version: '0.34.60', oneRoomOnly: true })
     expect(lc.limits.join('\n')).toMatch(/One room only/)
+    svc.create('oc-one', 'opencode')
+    const oc = svc.view('h_oc_one').harness
+    expect(oc).toMatchObject({ runtime: 'opencode', label: 'OpenCode', version: '1.19.5', oneRoomOnly: false })
+    expect(oc.limits.join('\n')).toMatch(/No tools: it reads the messages it is sent and answers in text\./)
+    expect(oc.limits.join('\n')).not.toMatch(/One room only|unless its rules switch one on/)
   })
 
   it('says nothing about who started a door that is stopped', async () => {
