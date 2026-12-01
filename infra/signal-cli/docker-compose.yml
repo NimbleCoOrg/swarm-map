@@ -28,7 +28,13 @@ services:
       - ALL
     cap_add:
       - DAC_OVERRIDE
-    mem_limit: 1024m
+    # A received attachment is returned by getAttachment as one base64 JSON
+    # string, held in the JVM heap several times over. Signal allows 100 MB
+    # attachments; the JVM's default heap (a quarter of mem_limit) fails with
+    # OutOfMemoryError at around 50 MB, and the agent sees a closed connection.
+    environment:
+      - JAVA_OPTS=-Xmx1g
+    mem_limit: 2048m
     cpus: "1.5"
     healthcheck:
       # signal-cli runs in JSON-RPC daemon mode — there is no REST /v1/about
