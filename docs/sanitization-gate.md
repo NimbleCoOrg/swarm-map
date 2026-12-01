@@ -95,9 +95,39 @@ PR range is scanned in full:
 | Upstream bytes copied or renamed to another path | scanned |
 | Symlink | scanned |
 
-A file the fork edits while resolving the merge is scanned whole, upstream's
-lines included. Findings in those lines are handled as in any pull request that
-touches the file: see "When the gate flags your change".
+### Upstream values in a file the fork edits
+
+A file the fork edits is scanned whole, upstream's lines included. A layer-1 hit
+in such a file is excused when upstream publishes the same value in a version of
+the file at the same path. Every limit below holds at once:
+
+- Same path only. A value upstream publishes in another file is not excused.
+- The exact matched value, byte for byte and case-sensitive, found as the same
+  class of hit when the scanner reads upstream's version. A fragment of a longer
+  upstream string does not count.
+- Any version of that path reachable from `upstream_ref`, matching the rule for
+  whole files.
+- Only a path upstream has had as a regular file. A file only the fork has, and
+  a symlink, get no excuse.
+- Never a provider token, a JWT or key material. These are the classes the gate
+  reports even inside `skip_paths`. One of them in a file the fork edits needs
+  an exact `allow_substrings` entry, which a person reviews.
+- Layer 1 only. Layer 2 reviews the file as usual.
+
+Everything else in the file fails as usual: a secret or an address the fork adds
+to an upstream file is not in upstream's versions, so it is reported.
+
+Each excused hit is printed, masked, with its path and class, followed by a
+count:
+
+```
+EXCUSED-BY-UPSTREAM docs/guide.md:
+  - email: mainta…
+upstream-sync: 1 layer-1 hit(s) excused by upstream, 0 remaining
+```
+
+A hit that remains is handled as in any pull request: see "When the gate flags
+your change".
 
 The run prints one line with the three counts, and shows it on the run summary:
 
@@ -137,12 +167,14 @@ repository under review.
 ### Failing closed
 
 The workflow fetches the upstream history itself, over public https with no
-credentials. It fetches commits and trees only, because blob ids are enough to
-compare. The run fails, with no fallback to skipping or to a narrower scan, when:
+credentials. It fetches commits and trees first, because blob ids are enough to
+compare whole files, and then the contents of only those upstream versions it
+needs to check a hit against. The run fails, with no fallback to skipping or to a narrower scan, when:
 
 - `upstream_repo` or `upstream_ref` is empty or is not a plain name;
 - the ref is not a branch or tag in the upstream repository;
 - the fetch fails or times out;
+- an upstream version needed to check a hit cannot be read;
 - the event is not `pull_request`.
 
 Both inputs reach the gate as environment values and are validated there. They

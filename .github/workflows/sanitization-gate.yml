@@ -98,6 +98,13 @@ name: sanitization-gate
 # copied to another path all differ, so they are scanned. Renames are not
 # followed. A symlink is always scanned.
 #
+# A file the fork edits is scanned whole. A layer-1 hit in it is excused only
+# when upstream publishes the exact same value, as the same class of hit, in a
+# version of the file at the same path. Never at another path, never in a file
+# only the fork has, never for a symlink, never for a provider token, JWT or key
+# (those need a reviewed allow_substrings entry), and never in layer 2. Each
+# excused hit is listed in the log with its path and class, and counted.
+#
 # A branch name may choose this mode, and that is safe: the mode can only leave
 # out bytes that the upstream repository already serves in public. The PR author
 # chooses the branch name and nothing else. upstream_repo and upstream_ref are
@@ -115,7 +122,8 @@ name: sanitization-gate
 # not matched; name that branch or its tag for such a sync.
 #
 # The workflow fetches the upstream history itself, over public https with no
-# credentials, as commits and trees only (blob ids are enough to compare). The
+# credentials: commits and trees, plus the contents of only those upstream file
+# versions a hit has to be checked against. The
 # upstream repository must be public. If the inputs are not a plain owner/name
 # and ref name, or the ref does not resolve, or the fetch fails, the run FAILS.
 # It never falls back to skipping, and never to a narrower scan.

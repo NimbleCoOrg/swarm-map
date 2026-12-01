@@ -918,7 +918,8 @@ def _upstream_git(args, what):
 def fetch_upstream(repo, ref, dest, url=None):
     """Fetch the history of one upstream branch or tag into a bare repository of
     its own at ``dest``, as UPSTREAM_LOCAL_REF. Commits and trees only: the
-    comparison needs blob ids, never blob contents. Raises UpstreamUnavailable on
+    file comparison needs blob ids, and upstream_excused_hits fetches the few
+    blob contents it needs later. Raises UpstreamUnavailable on
     any problem. ``url`` exists for the self-tests; the CLI always fetches
     upstream_url(repo)."""
     _check_upstream_inputs(repo, ref)
@@ -935,6 +936,9 @@ def fetch_upstream(repo, ref, dest, url=None):
                    "--", url, f"+{source}:{UPSTREAM_LOCAL_REF}"], f"fetching {repo} {source}")
     _upstream_git(["--git-dir", dest, "rev-parse", "--verify", "--quiet",
                    UPSTREAM_LOCAL_REF + "^{commit}"], f"resolving {repo} {source}")
+    # Where upstream_excused_hits fetches blob contents from, if it needs any.
+    _upstream_git(["--git-dir", dest, "config", "sanitizationgate.upstreamurl", url],
+                  "recording the upstream url")
     return source
 
 
@@ -958,8 +962,15 @@ def _worktree_blob_ids(root, rels):
 
 
 def upstream_identical_files(root, candidates, upstream_git_dir):
-    """The candidates whose bytes on disk equal a blob that some commit reachable
-    from the fetched upstream ref carries AT THE SAME PATH.
+    return upstream_path_index(root, candidates, upstream_git_dir)[0]
+
+
+def upstream_path_index(root, candidates, upstream_git_dir):
+    """(identical, versions). ``identical``: the candidates whose bytes on disk
+    equal a blob that some commit reachable from the fetched upstream ref
+    carries AT THE SAME PATH. ``versions``: for every other regular-file
+    candidate that upstream has had at the same path, the ids of every blob
+    upstream has had there.
 
     Every reachable commit, not only the tip: a sync merges a release, and the
     upstream branch has usually moved on since. Each commit is compared with its
@@ -974,12 +985,12 @@ def upstream_identical_files(root, candidates, upstream_git_dir):
     except (subprocess.CalledProcessError, FileNotFoundError):
         raise UpstreamUnavailable("could not hash the files under review") from None
     if not wanted:
-        return set()
+        return set(), {}
     proc = subprocess.Popen(
         ["git", "--git-dir", upstream_git_dir, "log", "--format=", "--raw", "-z", "--no-abbrev",
          "--no-renames", "--diff-merges=first-parent", "--root", UPSTREAM_LOCAL_REF, "--"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    identical, pending, tail = set(), None, b""
+    identical, versions, pending, tail = set(), {}, None, b""
     while True:
         block = proc.stdout.read(1 << 20)
         tokens = (tail + block).split(b"\0")
@@ -987,8 +998,10 @@ def upstream_identical_files(root, candidates, upstream_git_dir):
         for tok in tokens:
             if pending is not None:
                 rel = os.fsdecode(tok)
-                if wanted.get(rel) == pending:
-                    identical.add(rel)
+                if rel in wanted and pending.strip("0"):       # all zeros: a deletion
+                    if wanted[rel] == pending:
+                        identical.add(rel)
+                    versions.setdefault(rel, set()).add(pending)
                 pending = None
                 continue
             fields = tok.lstrip(b"\n").split(b" ")
@@ -998,18 +1011,117 @@ def upstream_identical_files(root, candidates, upstream_git_dir):
             break
     if proc.wait() != 0:
         raise UpstreamUnavailable("reading the upstream history failed")
-    return identical
+    for rel in identical:
+        versions.pop(rel, None)
+    return identical, versions
+
+
+def _upstream_blobs(upstream_git_dir, oids):
+    """Yield (id, bytes) for upstream blobs. The history was fetched without
+    blob contents, so the ones needed are fetched first, in one request."""
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    oids = sorted(oids)
+    check = subprocess.run(["git", "--git-dir", upstream_git_dir, "cat-file", "--batch-check"],
+                           input="\n".join(oids).encode() + b"\n", capture_output=True, env=env)
+    missing = [line.split()[0].decode() for line in check.stdout.splitlines()
+               if line.endswith(b" missing")]
+    if missing:
+        url = _upstream_git(["--git-dir", upstream_git_dir, "config", "--get",
+                             "sanitizationgate.upstreamurl"],
+                            "reading the upstream url").decode().strip()
+        for i in range(0, len(missing), 2000):
+            _upstream_git(["--git-dir", upstream_git_dir, "-c", "fetch.negotiationAlgorithm=noop",
+                           "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                           "--filter=blob:none", "--", url, *missing[i:i + 2000]],
+                          "fetching upstream file versions")
+    proc = subprocess.Popen(["git", "--git-dir", upstream_git_dir, "cat-file", "--batch"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env)
+    try:
+        for oid in oids:
+            proc.stdin.write(oid.encode() + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise UpstreamUnavailable("an upstream file version could not be read")
+            size = int(header[2])
+            data = proc.stdout.read(size + 1)[:size]
+            if len(data) != size:
+                raise UpstreamUnavailable("an upstream file version could not be read")
+            yield oid, data
+    finally:
+        proc.stdin.close()
+        proc.kill()
+        proc.wait()
+
+
+def upstream_excused_hits(det_hits, versions, upstream_git_dir, det_cfg=None):
+    """Remove from ``det_hits`` each layer-1 hit whose exact value upstream
+    publishes in a version of the file at the same path. Returns what was
+    removed, as {path: [(label, value)]}.
+
+    The same principle as leaving out an identical file, one value at a time: a
+    file the fork edits is scanned whole, and the upstream lines in it are not
+    the fork's to clean up. Limits, all on purpose:
+      * same path only. A value upstream publishes elsewhere proves nothing
+        about this file.
+      * the exact matched value, byte for byte, found as the same class of hit
+        when the scanner reads upstream's version.
+      * only paths upstream has had as a file. Never a fork-only path or a
+        symlink (``versions`` holds neither).
+      * never a provider token, a JWT or key material (HIGH_CONFIDENCE_LABELS).
+        Those are reported even inside fixture skip paths, and here too: one in
+        a file the fork edits needs an exact allow_substrings entry, which a
+        person reviews.
+    Layer 2 never sees any of this."""
+    todo = {}
+    for rel, hits in det_hits.items():
+        eligible = [h for h in hits if h[0] not in HIGH_CONFIDENCE_LABELS]
+        if eligible and versions.get(rel):
+            todo[rel] = eligible
+    if not todo:
+        return {}
+    owners = {}
+    for rel in todo:
+        for oid in versions[rel]:
+            owners.setdefault(oid, []).append(rel)
+    excused = {}
+    for oid, data in _upstream_blobs(upstream_git_dir, owners):
+        for rel in owners[oid]:
+            # Cheap test first: the value's bytes are in the blob at all. Then
+            # the real one: the scanner finds the same value, as the same class,
+            # in upstream's version. Containment alone would let a value that is
+            # only a fragment of a longer upstream string through.
+            near = [h for h in todo.get(rel, ())
+                    if h[1].encode("utf-8", "surrogateescape") in data]
+            if not near:
+                continue
+            found = set()
+            for text in (data.decode("utf-8", "replace"), data.decode("latin-1")):
+                found.update(scan_deterministic(text, [], det_cfg))
+            for hit in near:
+                if hit in found:
+                    todo[rel].remove(hit)
+                    excused.setdefault(rel, []).append(hit)
+        if not any(todo.values()):
+            break
+    for rel, hits in excused.items():
+        det_hits[rel] = [h for h in det_hits[rel] if h not in hits]
+        if not det_hits[rel]:
+            del det_hits[rel]
+    return excused
 
 
 def upstream_sync_scope(root, base_ref):
-    """(files changed in BASE...HEAD, the subset identical to upstream)."""
+    """(files changed in BASE...HEAD, the subset identical to upstream, and for
+    the rest the upstream blob ids each path has had)."""
     try:
         changed = git_changed_files(base_ref, root)
     except (subprocess.CalledProcessError, FileNotFoundError):
         raise UpstreamUnavailable(f"could not list the files changed in {base_ref}...HEAD") from None
-    identical = upstream_identical_files(
+    identical, versions = upstream_path_index(
         root, changed, os.environ.get("SANITIZE_UPSTREAM_GIT_DIR", "").strip())
-    return changed, identical
+    return changed, identical, versions
 
 
 _BINARY_SNIFF = 8192
@@ -1307,7 +1419,7 @@ def main(argv, root=".", client_factory=_make_client):
     if upstream_sync:
         base_ref = os.environ.get("SANITIZE_BASE_REF", "").strip() or "origin/main"
         try:
-            sync_changed, sync_identical = upstream_sync_scope(root, base_ref)
+            sync_changed, sync_identical, sync_versions = upstream_sync_scope(root, base_ref)
         except UpstreamUnavailable as exc:
             print(f"ERROR: upstream-sync: {exc}. Failing closed: without the upstream "
                   f"history no file can be shown to be upstream's.")
@@ -1400,6 +1512,25 @@ def main(argv, root=".", client_factory=_make_client):
                     self_allowed[hit[1]] = hit[0]
         if hits:
             det_hits[rel] = hits
+
+    # ---- upstream-sync only: values upstream publishes at the same path. Never
+    # silent: every excused hit is listed and counted.
+    if upstream_sync:
+        try:
+            excused = upstream_excused_hits(
+                det_hits, sync_versions,
+                os.environ.get("SANITIZE_UPSTREAM_GIT_DIR", "").strip(), det_cfg)
+        except UpstreamUnavailable as exc:
+            _report_det_hits(det_hits)
+            print(f"ERROR: upstream-sync: {exc}. Failing closed: the hits above could "
+                  f"not be compared with upstream.")
+            return 2
+        for rel, hits in excused.items():
+            print(f"EXCUSED-BY-UPSTREAM {rel}:")
+            for label, text in hits:
+                print(f"  - {label}: {_mask(text)}")
+        print(f"upstream-sync: {sum(len(h) for h in excused.values())} layer-1 hit(s) excused "
+              f"by upstream, {sum(len(h) for h in det_hits.values())} remaining")
 
     # Loud on purpose: the config file passing says nothing about whether the
     # new entries are acceptable. That is a maintainer's call.

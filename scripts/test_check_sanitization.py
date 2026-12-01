@@ -2265,6 +2265,177 @@ def test_scope_only_lists_the_scanned_files_and_scans_nothing(tmp_path, monkeypa
     assert "fork/leak.py" in out and "tests/fixture.txt" not in out
 
 
+
+# ---- upstream-sync: a value upstream publishes at the same path ---------------
+#
+# A file the fork edits is scanned whole, upstream's own lines included. A
+# layer-1 hit in such a file is excused only when upstream publishes the exact
+# same value in a version of the file at the same path.
+
+UP_ADDR = _F("maintainer", "@", "upstream-project", ".io")
+FORK_ADDR = _F("operator", "@", "fork-deployment", ".io")
+UP_GUIDE = f"# Guide\n\nQuestions go to {UP_ADDR}.\n"
+
+
+def _sync_with_guide(tmp_path, monkeypatch, fork_guide, extra=None, up_extra=None, allow_filter=False):
+    """Upstream publishes docs/guide.md holding UP_ADDR. The fork's sync PR
+    carries its own edit of that file."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    for rel, body in (up_extra or {}).items():
+        _write(str(up), rel, body)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    if allow_filter:
+        ugit("config", "uploadpack.allowFilter", "true")
+        ugit("config", "uploadpack.allowAnySHA1InWant", "true")
+    _write(str(fork), "sanitize.config.json", '{"sensitive_prefixes":["notes/"]}')
+    if fork_guide is not None:
+        _write(str(fork), "docs/guide.md", fork_guide)
+    for rel, body in (extra or {}).items():
+        _write(str(fork), rel, body)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    dest = _sync_env(monkeypatch, tmp_path, "file://" + str(up) if allow_filter else up)
+    return up, fork, git, dest
+
+
+def test_upstream_value_in_a_hand_edited_upstream_file_is_excused_and_listed(
+        tmp_path, monkeypatch, capsys):
+    _up, fork, _git, _d = _sync_with_guide(tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n")
+    assert cs.main(["--diff", "--deterministic-only"], root=str(fork)) == 1   # pr mode: no excuse
+    capsys.readouterr()
+    assert _sync(fork) == 0
+    out = capsys.readouterr().out
+    assert "EXCUSED-BY-UPSTREAM docs/guide.md:" in out and "  - email: " in out
+    assert "1 layer-1 hit(s) excused by upstream, 0 remaining" in out
+    assert UP_ADDR not in out                                   # masked like any hit
+
+
+def test_fork_added_secret_in_a_hand_edited_upstream_file_still_fails(
+        tmp_path, monkeypatch, capsys):
+    body = UP_GUIDE + f"\nOur operator: {FORK_ADDR}\nA pasted token {GH_PAT_P}\n"
+    _up, fork, _git, _d = _sync_with_guide(tmp_path, monkeypatch, body)
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "1 layer-1 hit(s) excused by upstream, 2 remaining" in out
+    block = out.split("SECRET/PII docs/guide.md:", 1)[1]
+    assert "email" in block and "github-token" in block
+
+
+def test_upstream_value_is_not_excused_at_another_path(tmp_path, monkeypatch):
+    """Path-scoped twice over: not in a fork-only file, and not in a different
+    upstream file that never held the value."""
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, None, extra={"fork/contacts.md": f"ask {UP_ADDR}\n"})
+    assert _sync(fork) == 1
+
+
+def test_upstream_value_from_another_upstream_file_is_not_excused(tmp_path, monkeypatch, capsys):
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, None,
+        up_extra={"lib/other.py": "print('other')\n"},
+        extra={"lib/other.py": f"print('other')  # ask {UP_ADDR}\n"})
+    assert _sync(fork) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_value_only_a_fork_file_holds_is_not_excused(tmp_path, monkeypatch):
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n",
+        extra={"fork/a.md": f"{FORK_ADDR}\n", "fork/b.md": f"{FORK_ADDR}\n"})
+    assert _sync(fork) == 1
+
+
+def test_upstream_excuse_is_exact_and_case_sensitive(tmp_path, monkeypatch):
+    for i, variant in enumerate((UP_ADDR.upper(), "x" + UP_ADDR, UP_ADDR[1:])):
+        sub = tmp_path / f"case{i}"
+        sub.mkdir()
+        _up, fork, _git, _d = _sync_with_guide(sub, monkeypatch, f"# Guide\n\nAsk {variant}.\n")
+        assert _sync(fork) == 1, variant
+
+
+def test_upstream_excuse_never_covers_provider_tokens_or_keys(tmp_path, monkeypatch, capsys):
+    """Same line the fixture skip_paths draw: a provider token or key in a file
+    the fork edits needs an exact, reviewed allow_substrings entry."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + "fork line\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "EXCUSED-BY-UPSTREAM" not in out and "github-token" in out
+
+
+def test_upstream_excuse_reads_every_version_the_path_has_had(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    _write(str(up), "docs/guide.md", "# Guide\n\nNo contact now.\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "drop contact")
+    _write(str(fork), "docs/guide.md", UP_GUIDE + "\nFork note.\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+
+
+def test_upstream_excuse_never_covers_a_symlink(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/contact", f"{UP_ADDR}\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "contact")
+    os.makedirs(str(fork / "docs"))
+    os.symlink(UP_ADDR, str(fork / "docs" / "contact"))
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+
+
+def test_upstream_excuse_does_not_touch_the_semantic_layer(tmp_path, monkeypatch, capsys):
+    """A hand-edited upstream file under a sensitive prefix is still reviewed,
+    and a semantic flag on it stands whatever upstream publishes."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    _write(str(fork), "docs/guide.md", UP_GUIDE + "\nFork note.\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    client = _FakeClient('{"flagged": true, "reasons": ["names one deployment"]}')
+    rc = cs.main(["--upstream-sync", "--require-semantic"], root=str(fork),
+                 client_factory=lambda: client)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "EXCUSED-BY-UPSTREAM docs/guide.md:" in out and "FLAGGED docs/guide.md:" in out
+
+
+def test_upstream_excuse_fetches_the_blobs_a_filtered_fetch_left_out(tmp_path, monkeypatch, capsys):
+    _up, fork, _git, dest = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n", allow_filter=True)
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    listed = subprocess.run(["git", "--git-dir", dest, "ls-tree", "-r", cs.UPSTREAM_LOCAL_REF,
+                             "--", "docs/guide.md"], check=True, capture_output=True, text=True).stdout
+    oid = listed.split()[2]
+    assert subprocess.run(["git", "--git-dir", dest, "cat-file", "-e", oid], env=env,
+                          capture_output=True).returncode != 0      # the filter really applied
+    assert _sync(fork) == 0
+    assert "1 layer-1 hit(s) excused by upstream, 0 remaining" in capsys.readouterr().out
+
+
+def test_upstream_excuse_fails_closed_when_upstream_blobs_cannot_be_read(
+        tmp_path, monkeypatch, capsys):
+    up, fork, _git, dest = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n", allow_filter=True)
+    import shutil
+    shutil.rmtree(str(up))                                          # upstream is gone
+    assert _sync(fork) == 2
+    assert "ERROR: upstream-sync:" in capsys.readouterr().out
+
 def test_workflow_never_interpolates_upstream_inputs_into_a_script():
     """The upstream inputs are data. They reach a step through env only."""
     wf = _gate_workflow()
