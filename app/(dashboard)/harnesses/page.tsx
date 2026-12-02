@@ -16,7 +16,7 @@ import type { Harness } from '@/lib/types'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { toast } from 'sonner'
-import { busyRefusal } from '@/lib/restart-outcome'
+import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 
 type FleetDrift = {
   checkedAt: number
@@ -96,19 +96,18 @@ export default function HarnessesPage() {
     else restartOne(action.id)
   }
 
-  async function restartAll(force = false) {
+  async function restartAll() {
     try {
-      const res = await fetch('/api/harnesses/restart-running', force
-        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }
-        : { method: 'POST' })
+      const res = await fetch('/api/harnesses/restart-running', { method: 'POST' })
       if (!res.ok) throw new Error('Failed')
       const data = await res.json().catch(() => null) as { restarted?: string[]; skipped?: string[] } | null
       const skipped = data?.skipped ?? []
       if (skipped.length > 0) {
         const names = skipped.map((id) => harnesses?.find((h) => h.id === id)?.name ?? id).join(', ')
-        toast.warning(`Restarting ${data?.restarted?.length ?? 0} harnesses. Skipped ${skipped.length} that are mid-task: ${names}`, {
-          action: { label: 'Restart anyway', onClick: () => restartAll(true) },
-        })
+        toast.warning(
+          `Restarting ${data?.restarted?.length ?? 0} harnesses. Skipped ${skipped.length} that are mid-task: ${names}`,
+          restartAnyway(() => restartSkipped(skipped)),
+        )
       } else {
         toast.success(`Restarting ${data?.restarted?.length ?? running.length} harnesses`)
       }
@@ -116,6 +115,20 @@ export default function HarnessesPage() {
     } catch {
       toast.error('Restart failed')
     }
+  }
+
+  // Only the agents the bulk restart left alone: the rest have just restarted.
+  async function restartSkipped(ids: string[]) {
+    const results = await Promise.all(ids.map((id) =>
+      fetch(`/api/harnesses/${id}/restart`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'quick', force: true }),
+      }).then((res) => res.ok).catch(() => false)))
+    const failed = results.filter((ok) => !ok).length
+    if (failed > 0) toast.error(`${failed} of ${ids.length} restarts failed`)
+    else toast.success(`Restarting ${ids.length} harnesses`)
+    refetch()
   }
 
   async function restartOne(id: string, force = false) {
@@ -126,7 +139,7 @@ export default function HarnessesPage() {
       if (!res.ok) {
         const busy = busyRefusal(res.status, await res.json().catch(() => null))
         if (busy) {
-          toast.error(busy, { action: { label: 'Restart anyway', onClick: () => restartOne(id, true) } })
+          toast.error(busy, restartAnyway(() => restartOne(id, true)))
           return
         }
         throw new Error('Failed')

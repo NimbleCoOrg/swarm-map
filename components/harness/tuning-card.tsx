@@ -4,7 +4,7 @@
 import { useState, useEffect } from 'react'
 import { Brain, Loader2, Save, RotateCw } from 'lucide-react'
 import { toast } from 'sonner'
-import { busyRefusal } from '@/lib/restart-outcome'
+import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 import type { TuningKey, TuningSpec, TuningValues } from '@/lib/services/tuning-writer'
 
 const LABELS: Record<TuningKey, { label: string; hint: string }> = {
@@ -97,7 +97,7 @@ export function TuningCard({ harnessId }: Props) {
         toast.success('Harness restarted')
         setSaved(false)
       } else if (busy) {
-        toast.error(busy, { action: { label: 'Restart anyway', onClick: () => handleRestart(true) } })
+        toast.error(busy, restartAnyway(() => handleRestart(true)))
       } else {
         toast.error(data.error || 'Restart failed')
       }

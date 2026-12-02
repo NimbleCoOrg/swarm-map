@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { services } from '@/lib/services'
 import { isRestarting } from '@/lib/services/restart-tracker'
-import { busyRestartMessage } from '@/lib/services/agent-activity'
+import { busyRestartMessage, busyRestartNotice } from '@/lib/services/agent-activity'
 import type { RestartMode } from '@/lib/types'
 import { requireHarness } from '@/lib/harness-ref'
 
@@ -32,6 +32,7 @@ export async function POST(
     return NextResponse.json(
       {
         error: busyRestartMessage(activity.lastActivityAt, now),
+        message: busyRestartNotice(activity.lastActivityAt, now),
         busy: true,
         lastActivityAt: new Date(activity.lastActivityAt).toISOString(),
       },

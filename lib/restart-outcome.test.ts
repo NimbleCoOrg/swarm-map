@@ -5,7 +5,7 @@
  * as "restarting".
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { busyRefusal, failedRestarts, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
+import { BUSY_TOAST_DURATION_MS, busyRefusal, failedRestarts, restartAnyway, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -92,9 +92,25 @@ describe('busyRefusal', () => {
     expect(busyRefusal(409, { error: 'This agent is mid-task', busy: true })).toBe('This agent is mid-task')
   })
 
+  it('prefers the wording written for the dashboard', () => {
+    expect(busyRefusal(409, { error: 'mid-task, resend with "force": true', message: 'mid-task', busy: true })).toBe('mid-task')
+  })
+
   it('returns null for any other response', () => {
     expect(busyRefusal(409, { error: 'Restart already in progress' })).toBeNull()
     expect(busyRefusal(500, { error: 'boom', busy: true })).toBeNull()
     expect(busyRefusal(409, null)).toBeNull()
+  })
+})
+
+describe('restartAnyway', () => {
+  it('keeps the toast up long enough to act on, with the one force control', () => {
+    const onClick = vi.fn()
+    const opts = restartAnyway(onClick)
+    expect(BUSY_TOAST_DURATION_MS).toBeGreaterThanOrEqual(20_000)
+    expect(opts.duration).toBe(BUSY_TOAST_DURATION_MS)
+    expect(opts.action.label).toBe('Restart anyway')
+    opts.action.onClick()
+    expect(onClick).toHaveBeenCalledTimes(1)
   })
 })

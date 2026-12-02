@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import { AGENT_BUSY_THRESHOLD_MS, busyRestartMessage, detectAgentActivity } from '../agent-activity'
+import { AGENT_BUSY_THRESHOLD_MS, busyRestartMessage, busyRestartNotice, detectAgentActivity } from '../agent-activity'
 
 const SESSION = '[20260102_030405_abcdef01]'
 const apiCall = (ts: string) => `${ts} INFO ${SESSION} agent.conversation_loop: API call #44: model=some-model`
@@ -73,9 +73,48 @@ describe('detectAgentActivity', () => {
     expect(result.busy).toBe(false)
   })
 
+  it('reads a line with no session id', () => {
+    const result = detectAgentActivity('2026-01-02 03:04:40,000 INFO agent.conversation_loop: API call #2: model=m', NOW)
+    expect(result).toEqual({ busy: true, lastActivityAt: Date.UTC(2026, 0, 2, 3, 4, 40) })
+  })
+
+  it('reads the line a failed tool logs', () => {
+    const line = `2026-01-02 03:04:41,000 WARNING ${SESSION} agent.tool_executor: Tool terminal returned error (20.22s, 2066 chars)`
+    expect(detectAgentActivity(line, NOW)).toEqual({ busy: true, lastActivityAt: Date.UTC(2026, 0, 2, 3, 4, 41) })
+  })
+
+  it('reads the start and the end of a context compression', () => {
+    const started = `2026-01-02 03:04:42,000 INFO ${SESSION} agent.conversation_compression: context compression started`
+    const done = `2026-01-02 03:04:43,000 INFO ${SESSION} agent.conversation_compression: context compression done`
+    expect(detectAgentActivity(started, NOW).lastActivityAt).toBe(Date.UTC(2026, 0, 2, 3, 4, 42))
+    expect(detectAgentActivity(done, NOW).lastActivityAt).toBe(Date.UTC(2026, 0, 2, 3, 4, 43))
+  })
+
+  it('reports busy for a timestamp slightly ahead of the clock', () => {
+    expect(detectAgentActivity(apiCall('2026-01-02 03:05:04,000'), NOW).busy).toBe(true)
+  })
+
+  it('ignores lines written before `since`, the start of the current process', () => {
+    const tail = [apiCall('2026-01-02 03:04:30,000'), toolDone('2026-01-02 03:04:40,000')].join('\n')
+    const since = Date.UTC(2026, 0, 2, 3, 4, 45)
+    expect(detectAgentActivity(tail, NOW, AGENT_BUSY_THRESHOLD_MS, since)).toEqual({ busy: false, lastActivityAt: null })
+    const after = `${tail}\n${apiCall('2026-01-02 03:04:50,000')}`
+    expect(detectAgentActivity(after, NOW, AGENT_BUSY_THRESHOLD_MS, since)).toEqual({ busy: true, lastActivityAt: Date.UTC(2026, 0, 2, 3, 4, 50) })
+  })
+
   it('takes the newest line, not the last matching one in the text', () => {
     const tail = [toolDone('2026-01-02 03:04:55,000'), apiCall('2026-01-02 03:00:00,000')].join('\n')
     expect(detectAgentActivity(tail, NOW).lastActivityAt).toBe(Date.UTC(2026, 0, 2, 3, 4, 55))
+  })
+})
+
+describe('busyRestartNotice', () => {
+  it('says the same without the API hint, for a screen that has its own control', () => {
+    const msg = busyRestartNotice(NOW - 12_400, NOW)
+    expect(msg).toContain('mid-task')
+    expect(msg).toContain('12 seconds ago')
+    expect(msg).not.toContain('force')
+    expect(busyRestartMessage(NOW - 12_400, NOW).startsWith(msg)).toBe(true)
   })
 })
 

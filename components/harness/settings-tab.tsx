@@ -4,7 +4,7 @@
 import { useState, useEffect } from 'react'
 import { Shield, Loader2, Save, RotateCw } from 'lucide-react'
 import { toast } from 'sonner'
-import { busyRefusal } from '@/lib/restart-outcome'
+import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 import type { Surface } from '@/lib/types'
 import { TuningCard } from './tuning-card'
 import { ChatUpdatesCard } from './chat-updates-card'
@@ -194,7 +194,7 @@ useEffect(() => {
         toast.success('Harness restarted')
         setSaved(false)
       } else if (busy) {
-        toast.error(busy, { action: { label: 'Restart anyway', onClick: () => handleRestart(true) } })
+        toast.error(busy, restartAnyway(() => handleRestart(true)))
       } else {
         toast.error(data.error || 'Restart failed')
       }

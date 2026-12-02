@@ -34,7 +34,7 @@ import { Switch } from '@/components/ui/switch'
 import { TIER_LABELS } from '@/lib/constants'
 import { ModelsTab, cascadeSaveConflict, type ModelConfig } from '@/components/harness/models-tab'
 import { BUDGET_HINT, BUDGET_LABEL } from '@/lib/budget-copy'
-import { busyRefusal, failedRestarts, requestRestart, restartFailureMessage } from '@/lib/restart-outcome'
+import { busyRefusal, failedRestarts, requestRestart, restartAnyway, restartFailureMessage } from '@/lib/restart-outcome'
 import { isDoorRuntime } from '@/lib/services/runtime-adapter'
 import { DoorAgentPage } from '@/components/harness/door-agent-page'
 
@@ -440,7 +440,7 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
         setSettingsSaved(false)
         refetch()
       } else if (busy) {
-        toast.error(busy, { action: { label: 'Restart anyway', onClick: () => handleSettingsRestart(true) } })
+        toast.error(busy, restartAnyway(() => handleSettingsRestart(true)))
       } else {
         toast.error(data.error || 'Restart failed')
       }
@@ -522,7 +522,7 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
       if (!res.ok) {
         const busy = busyRefusal(res.status, await res.json().catch(() => null))
         if (busy) {
-          toast.error(busy, { id: toastId, action: { label: 'Restart anyway', onClick: () => doRestart(mode, true) } })
+          toast.error(busy, { id: toastId, ...restartAnyway(() => doRestart(mode, true)) })
           return
         }
         throw new Error('Failed')

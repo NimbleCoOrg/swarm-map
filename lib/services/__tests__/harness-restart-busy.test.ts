@@ -4,6 +4,7 @@ import { HarnessService, readAgentActivity } from '../harness'
 import { Storage } from '../storage'
 import { DockerService } from '../docker'
 import { AuditService } from '../audit'
+import { markRestarting, clearRestarting } from '../restart-tracker'
 import { ConfigService } from '../config'
 import type { Harness } from '@/lib/types'
 import fs from 'fs'
@@ -52,7 +53,7 @@ describe('restart busy guard in HarnessService', () => {
   it('reads a busy agent from the tail of its agent.log', () => {
     const now = Date.now()
     writeLog('busy', `${stamp(now - 5_000)} INFO [s] agent.tool_executor: tool terminal completed (0.11s, 539 chars)\n`)
-    expect(readAgentActivity(harness('busy'), now).busy).toBe(true)
+    expect(readAgentActivity(harness('busy'), { now }).busy).toBe(true)
   })
 
   it('treats a missing log as not busy', () => {
@@ -67,7 +68,71 @@ describe('restart busy guard in HarnessService', () => {
   it('treats a runtime other than hermes as not busy', () => {
     const now = Date.now()
     writeLog('other', `${stamp(now - 5_000)} INFO [s] agent.conversation_loop: API call #1: model=m\n`)
-    expect(readAgentActivity(harness('other', { runtime: 'custom' }), now).busy).toBe(false)
+    expect(readAgentActivity(harness('other', { runtime: 'custom' }), { now }).busy).toBe(false)
+  })
+
+  it('reads the personal agent from ~/.hermes', () => {
+    const now = Date.now()
+    const dir = path.join(home, '.hermes', 'logs')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'agent.log'), `${stamp(now - 5_000)} INFO [s] agent.conversation_loop: API call #1: model=m\n`)
+    expect(readAgentActivity(harness('personal'), { now }).busy).toBe(true)
+  })
+
+  it('falls back to agent.log.1 when a fresh rotation left the current file without a turn line', () => {
+    const now = Date.now()
+    writeLog('rotated', '')
+    fs.writeFileSync(path.join(home, '.hermes-rotated', 'logs', 'agent.log.1'), `${stamp(now - 5_000)} INFO [s] agent.tool_executor: tool terminal completed (0.1s, 5 chars)\n`)
+    expect(readAgentActivity(harness('rotated'), { now }).busy).toBe(true)
+    // A current file with its own turn line is the one that counts.
+    writeLog('rotated', `${stamp(now - 600_000)} INFO [s] agent.conversation_loop: API call #1: model=m\n`)
+    expect(readAgentActivity(harness('rotated'), { now })).toEqual({ busy: false, lastActivityAt: now - 600_000 })
+  })
+
+  it('does not count lines the previous process wrote', () => {
+    const now = Date.now()
+    writeLog('bounced', `${stamp(now - 30_000)} INFO [s] agent.conversation_loop: API call #9: model=m\n`)
+    expect(readAgentActivity(harness('bounced'), { now, since: now - 10_000 }).busy).toBe(false)
+    expect(readAgentActivity(harness('bounced'), { now, since: now - 60_000 }).busy).toBe(true)
+  })
+
+  describe('activity', () => {
+    beforeEach(() => {
+      writeLog('gamma', `${stamp(Date.now() - 30_000)} INFO [s] agent.conversation_loop: API call #9: model=m\n`)
+      vi.spyOn(service, 'get').mockReturnValue(harness('gamma'))
+    })
+    const startedAgo = (ms: number) =>
+      vi.mocked(docker.inspectState).mockReturnValue({ running: true, status: 'running', restartCount: 0, startedAt: new Date(Date.now() - ms).toISOString() })
+
+    it('is busy when the turn line is newer than the container start', () => {
+      startedAgo(3_600_000)
+      expect(service.activity('h_gamma').busy).toBe(true)
+    })
+
+    it('is idle when the container started after the newest turn line', () => {
+      startedAgo(10_000)
+      expect(service.activity('h_gamma').busy).toBe(false)
+    })
+
+    it('is idle when the container start is unknown or the container is down', () => {
+      vi.mocked(docker.inspectState).mockReturnValue(null)
+      expect(service.activity('h_gamma').busy).toBe(false)
+      vi.mocked(docker.inspectState).mockReturnValue({ running: true, status: 'running', restartCount: 0, startedAt: '' })
+      expect(service.activity('h_gamma').busy).toBe(false)
+      vi.mocked(docker.inspectState).mockReturnValue({ running: false, status: 'exited', restartCount: 0, startedAt: new Date(Date.now() - 3_600_000).toISOString() })
+      expect(service.activity('h_gamma').busy).toBe(false)
+    })
+
+    it('is idle while a restart this service started is under way', () => {
+      startedAgo(3_600_000)
+      markRestarting('h_gamma', 'recreate')
+      try {
+        expect(service.activity('h_gamma').busy).toBe(false)
+      } finally {
+        clearRestarting('h_gamma')
+      }
+      expect(service.activity('h_gamma').busy).toBe(true)
+    })
   })
 
   it('marks a forced restart in the audit log, and leaves a plain one unmarked', () => {
@@ -93,6 +158,7 @@ describe('restart busy guard in HarnessService', () => {
       writeLog('busy', `${stamp(now - 5_000)} INFO [s] agent.conversation_loop: API call #3: model=m\n`)
       writeLog('idle', `${stamp(now - 600_000)} INFO [s] agent.conversation_loop: API call #3: model=m\n`)
       vi.spyOn(service, 'list').mockReturnValue([harness('busy'), harness('idle')])
+      vi.mocked(docker.inspectState).mockReturnValue({ running: true, status: 'running', restartCount: 0, startedAt: new Date(now - 3_600_000).toISOString() })
     })
 
     it('skips busy agents and reports them', () => {

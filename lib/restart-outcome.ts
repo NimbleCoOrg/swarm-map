@@ -54,14 +54,23 @@ export function restartFailureMessage(
 }
 
 /**
- * Client side: the server's message when a restart was refused (409) because
- * the agent is mid-task, else null. The caller shows it and offers to resend
- * the restart with `force: true`.
+ * Client side: what to show when a restart was refused (409) because the
+ * agent is mid-task, else null. Prefers `message`, the wording without the
+ * API's force hint. The caller shows it with restartAnyway().
  */
 export function busyRefusal(status: number, body: unknown): string | null {
-  const b = body as { busy?: unknown; error?: unknown } | null
+  const b = body as { busy?: unknown; error?: unknown; message?: unknown } | null
   if (status !== 409 || b?.busy !== true) return null
+  if (typeof b.message === 'string') return b.message
   return typeof b.error === 'string' ? b.error : 'This agent is mid-task.'
+}
+
+/** How long a toast that offers "Restart anyway" stays up. It is the only force control on the page. */
+export const BUSY_TOAST_DURATION_MS = 20 * 1000
+
+/** Client side: the toast options that offer a forced restart. */
+export function restartAnyway(onClick: () => void): { duration: number; action: { label: string; onClick: () => void } } {
+  return { duration: BUSY_TOAST_DURATION_MS, action: { label: 'Restart anyway', onClick } }
 }
 
 /**

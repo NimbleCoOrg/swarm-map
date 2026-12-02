@@ -53,6 +53,9 @@ describe('POST /api/harnesses/[id]/restart', () => {
     expect(data.error).toContain('12 seconds ago')
     expect(data.error).toContain('"force": true')
     expect(data.lastActivityAt).toBe(new Date(NOW - 12_000).toISOString())
+    // The dashboard has its own control, so its wording leaves the API hint out.
+    expect(data.message).toContain('12 seconds ago')
+    expect(data.message).not.toContain('force')
     expect(mockHarness.restart).not.toHaveBeenCalled()
   })
 
