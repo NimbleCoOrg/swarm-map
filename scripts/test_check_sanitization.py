@@ -1963,3 +1963,570 @@ def test_config_pr_self_allow_in_diff_mode(tmp_path, monkeypatch, capsys):
     _write(str(tmp_path), "docs/a.md", f"reach {NEW_ADDR}")
     git("add", "-A"); git("commit", "-qm", "use it")
     assert cs.main(["--diff", "--deterministic-only"], root=str(tmp_path)) == 1
+
+
+# =============================================================================
+# upstream-sync mode. A fork's sync PR carries thousands of files the upstream
+# project already publishes. The mode drops from the scan set every file whose
+# bytes upstream has published at the same path, and judges everything else as
+# pr mode does. All fixtures here are local repositories: no test touches the
+# network.
+# =============================================================================
+
+UPSTREAM_FIXTURE = f"fixture token for upstream's own tests: {GH_PAT_P}\n"
+
+
+def _upstream_and_fork(tmp_path):
+    """An upstream repo with two commits on main (tag v1 on the first), and a
+    fork repo on a feature branch off its own main. Returns (upstream dir, fork
+    dir, fork git runner)."""
+    up = tmp_path / "upstream"
+    up.mkdir()
+    ugit = _git_repo(up)
+    _write(str(up), "lib/a.py", "print('upstream a, first release')\n")
+    _write(str(up), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    _write(str(up), "docs/gone.md", "Upstream page, removed in the next release.\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "first release"); ugit("tag", "v1")
+    _write(str(up), "lib/a.py", "print('upstream a, second release')\n")
+    ugit("rm", "-q", "docs/gone.md")
+    ugit("add", "-A"); ugit("commit", "-qm", "second release")
+
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    git = _git_repo(fork)
+    _write(str(fork), "sanitize.config.json", '{"sensitive_prefixes":["docs/"]}')
+    _write(str(fork), "fork/own.py", "print('fork')\n")
+    git("add", "-A"); git("commit", "-qm", "base")
+    git("checkout", "-q", "-b", "upstream-sync-test")
+    return up, fork, git
+
+
+def _sync_env(monkeypatch, tmp_path, up, ref="main"):
+    """Fetch the upstream ref the way the workflow does, from the local path."""
+    dest = str(tmp_path / "upstream-fetch.git")
+    cs.fetch_upstream("example-owner/example-repo", ref, dest, url=str(up))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("SANITIZE_BASE_REF", "main")
+    monkeypatch.setenv("SANITIZE_UPSTREAM_GIT_DIR", dest)
+    return dest
+
+
+def _sync(fork, *extra):
+    return cs.main(["--upstream-sync", "--deterministic-only", *extra], root=str(fork))
+
+
+def test_upstream_sync_does_not_scan_a_file_identical_to_upstream(tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    _write(str(fork), "lib/a.py", "print('upstream a, second release')\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+    out = capsys.readouterr().out
+    assert ("upstream-sync scope: 2 file(s) in the PR range, 2 identical to upstream "
+            "and not scanned, 0 scanned") in out
+    # pr mode judges the same range in full, upstream's fixture included.
+    assert cs.main(["--diff", "--deterministic-only"], root=str(fork)) == 1
+
+
+def test_upstream_sync_scans_a_file_one_byte_away_from_upstream(tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + " ")
+    _write(str(fork), "lib/a.py", f"print('upstream a, second release') # {GH_PAT_U}\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "2 file(s) in the PR range, 0 identical to upstream and not scanned, 2 scanned" in out
+    # Scanned, not left out: upstream's own token is found and excused by value,
+    # and the token the fork wrote one comment away from upstream's line fails.
+    assert "EXCUSED-BY-UPSTREAM (credential-shaped) tests/fixture.txt:" in out
+    assert "SECRET/PII lib/a.py:" in out and "SECRET/PII tests/fixture.txt:" not in out
+
+
+def test_upstream_sync_scans_a_fork_only_file(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    _write(str(fork), "fork/settings.py", "print('clean')\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+    _write(str(fork), "fork/settings.py", f"TOKEN = '{GH_PAT_P}'\n")
+    git("add", "-A"); git("commit", "-qm", "leak")
+    assert _sync(fork) == 1
+
+
+def test_upstream_sync_catches_a_secret_planted_in_a_hand_edited_upstream_file(
+        tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "lib/a.py", "print('upstream a, second release')\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+    _write(str(fork), "lib/a.py", f"print('upstream a, second release')\nKEY = '{GH_PAT_P}'\n")
+    git("add", "-A"); git("commit", "-qm", "merge fix-up")
+    assert _sync(fork) == 1
+    assert "lib/a.py" in capsys.readouterr().out
+
+
+def test_upstream_sync_scans_a_path_upstream_deleted_when_the_bytes_differ(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "docs/gone.md", f"The fork's own page now. token {GH_PAT_P}\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+
+
+def test_upstream_sync_matches_every_commit_reachable_from_the_ref(tmp_path, monkeypatch, capsys):
+    """A sync merges a release, not the moving tip: bytes upstream published in
+    any commit reachable from the ref are upstream's, at that path."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "lib/a.py", "print('upstream a, first release')\n")   # no longer the tip
+    _write(str(fork), "docs/gone.md", "Upstream page, removed in the next release.\n")
+    git("add", "-A"); git("commit", "-qm", "sync to v1")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+    assert "2 identical to upstream and not scanned, 0 scanned" in capsys.readouterr().out
+
+
+def test_upstream_sync_does_not_match_commits_outside_the_ref(tmp_path, monkeypatch):
+    """Pinned to tag v1, content only the later commit carries is not excluded."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "tests/late.txt", UPSTREAM_FIXTURE)
+    ugit("add", "-A"); ugit("commit", "-qm", "third release")
+    _write(str(fork), "tests/late.txt", UPSTREAM_FIXTURE)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up, ref="v1")
+    assert _sync(fork) == 1
+
+
+def test_upstream_sync_compares_at_the_same_path(tmp_path, monkeypatch):
+    """Upstream bytes copied to another path are a new file here, and scanned."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "fork/copied.txt", UPSTREAM_FIXTURE)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+
+
+def test_upstream_sync_sees_a_blob_that_only_a_merge_commit_carries(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    ugit("checkout", "-q", "-b", "side", "v1")
+    _write(str(up), "lib/side.py", "print('side')\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "side")
+    ugit("checkout", "-q", "main")
+    ugit("merge", "-q", "--no-ff", "--no-commit", "side")
+    _write(str(up), "lib/a.py", "print('upstream a, resolved in the merge')\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "merge side")
+    _write(str(fork), "lib/a.py", "print('upstream a, resolved in the merge')\n")
+    _write(str(fork), "lib/side.py", "print('side')\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    dest = _sync_env(monkeypatch, tmp_path, up)
+    changed = cs.git_changed_files("main", str(fork))
+    assert cs.upstream_identical_files(str(fork), changed, dest) == {"lib/a.py", "lib/side.py"}
+
+
+def test_upstream_sync_always_scans_a_symlink(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    os.symlink("tests/fixture.txt", str(fork / "link.txt"))
+    git("add", "-A"); git("commit", "-qm", "sync")
+    dest = _sync_env(monkeypatch, tmp_path, up)
+    changed = cs.git_changed_files("main", str(fork))
+    assert cs.upstream_identical_files(str(fork), changed, dest) == {"tests/fixture.txt"}
+
+
+def test_upstream_sync_judges_the_bytes_on_disk_not_the_commit(tmp_path, monkeypatch):
+    """The scanner reads the working tree, so identity is decided on the same
+    bytes: an uncommitted edit to an upstream file is scanned."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + f"not committed: {GH_PAT_U}\n")
+    assert _sync(fork) == 1
+
+
+def test_upstream_sync_semantic_layer_reviews_only_the_scanned_files(tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/upstream.md", "Upstream's own guide.\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "docs")
+    _write(str(fork), "docs/upstream.md", "Upstream's own guide.\n")
+    _write(str(fork), "docs/ours.md", "The fork's own guide.\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    client = _FakeClient('{"flagged": false, "reasons": []}')
+    rc = cs.main(["--upstream-sync", "--require-semantic"], root=str(fork),
+                 client_factory=lambda: client)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "ok      docs/ours.md" in out and "docs/upstream.md" not in out
+
+
+def test_upstream_sync_fails_closed_when_no_upstream_was_fetched(tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "fork/new.py", "print('clean')\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    monkeypatch.setenv("SANITIZE_BASE_REF", "main")
+    monkeypatch.delenv("SANITIZE_UPSTREAM_GIT_DIR", raising=False)
+    assert _sync(fork) == 2
+    monkeypatch.setenv("SANITIZE_UPSTREAM_GIT_DIR", str(tmp_path / "never-fetched.git"))
+    assert _sync(fork) == 2
+    empty = tmp_path / "empty.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(empty)], check=True)
+    monkeypatch.setenv("SANITIZE_UPSTREAM_GIT_DIR", str(empty))
+    assert _sync(fork) == 2
+    assert _sync(fork, "--scope-only") == 2
+    out = capsys.readouterr().out
+    assert out.count("ERROR: upstream-sync:") == 4 and "MISSING" not in out
+
+
+def test_fetch_upstream_fails_closed_on_an_unresolvable_ref(tmp_path):
+    up, _fork, _git = _upstream_and_fork(tmp_path)
+    with pytest.raises(cs.UpstreamUnavailable):
+        cs.fetch_upstream("example-owner/example-repo", "no-such-branch",
+                          str(tmp_path / "d1.git"), url=str(up))
+    with pytest.raises(cs.UpstreamUnavailable):
+        cs.fetch_upstream("example-owner/example-repo", "main",
+                          str(tmp_path / "d2.git"), url=str(tmp_path / "no-such-repo"))
+
+
+def test_fetch_upstream_cli_exits_2_on_bad_input(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SANITIZE_UPSTREAM_GIT_DIR", str(tmp_path / "d.git"))
+    monkeypatch.setenv("SANITIZE_UPSTREAM_REPO", "example-owner/example-repo")
+    monkeypatch.delenv("SANITIZE_UPSTREAM_REF", raising=False)
+    assert cs.main(["--fetch-upstream"], root=str(tmp_path)) == 2
+    monkeypatch.setenv("SANITIZE_UPSTREAM_REF", "main; echo pwned")
+    assert cs.main(["--fetch-upstream"], root=str(tmp_path)) == 2
+    assert capsys.readouterr().out.count("ERROR: upstream-sync:") == 2
+    assert not (tmp_path / "d.git").exists()
+
+
+def test_fetch_upstream_accepts_a_tag(tmp_path):
+    up, _fork, _git = _upstream_and_fork(tmp_path)
+    dest = str(tmp_path / "d.git")
+    cs.fetch_upstream("example-owner/example-repo", "v1", dest, url=str(up))
+    want = subprocess.run(["git", "-C", str(up), "rev-parse", "v1^{commit}"],
+                          check=True, capture_output=True, text=True).stdout
+    got = subprocess.run(["git", "--git-dir", dest, "rev-parse", cs.UPSTREAM_LOCAL_REF + "^{commit}"],
+                         check=True, capture_output=True, text=True).stdout
+    assert got == want
+
+
+@pytest.mark.parametrize("repo", [
+    "", "example-repo", "a/b/c", "example-owner/example-repo; id", "$(id)/x", "-o/x",
+    "example-owner/..", "example-owner/.", "https://example.com/a/b", "example-owner/a b",
+    "example-owner/`id`", "../x", "example-owner/x\nexample-owner/y",
+])
+def test_upstream_repo_must_be_a_plain_owner_and_name(repo, tmp_path):
+    with pytest.raises(cs.UpstreamUnavailable):
+        cs.fetch_upstream(repo, "main", str(tmp_path / "d.git"), url=str(tmp_path))
+
+
+@pytest.mark.parametrize("ref", [
+    "", "-main", "--upload-pack=id", "main; id", "$(id)", "a..b", "a b", "refs/heads/main",
+    "main:refs/heads/x", "+main", "a//b", "main/", "x.lock", "v1^{commit}", "HEAD~1", "a\nb",
+    "main@{1}", "*", "0123456789abcdef0123456789abcdef01234567", "0123abc",
+])
+def test_upstream_ref_must_be_a_plain_branch_or_tag_name(ref, tmp_path):
+    """A commit id is refused on purpose: a hosting service can serve a commit
+    by id through a repository that never published it on a branch or tag."""
+    with pytest.raises(cs.UpstreamUnavailable):
+        cs.fetch_upstream("example-owner/example-repo", ref, str(tmp_path / "d.git"),
+                          url=str(tmp_path))
+
+
+def test_upstream_repo_cannot_be_the_repository_under_review(tmp_path, monkeypatch):
+    up, _fork, _git = _upstream_and_fork(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "Example-Owner/example-repo")
+    with pytest.raises(cs.UpstreamUnavailable):
+        cs.fetch_upstream("example-owner/Example-Repo", "main", str(tmp_path / "d.git"),
+                          url=str(up))
+
+
+def test_upstream_fetch_url_is_built_only_from_the_validated_name():
+    assert cs.upstream_url("example-owner/example-repo") == \
+        "https://github.com/example-owner/example-repo.git"
+
+
+def test_scope_only_lists_the_scanned_files_and_scans_nothing(tmp_path, monkeypatch, capsys):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE)
+    _write(str(fork), "fork/leak.py", f"TOKEN = '{GH_PAT_P}'\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert cs.main(["--upstream-sync", "--scope-only"], root=str(fork)) == 0
+    out = capsys.readouterr().out
+    assert "2 file(s) in the PR range, 1 identical to upstream and not scanned, 1 scanned" in out
+    assert "fork/leak.py" in out and "tests/fixture.txt" not in out
+
+
+
+# ---- upstream-sync: a value upstream publishes at the same path ---------------
+#
+# A file the fork edits is scanned whole, upstream's own lines included. A
+# layer-1 hit in such a file is excused only when upstream publishes the exact
+# same value in a version of the file at the same path.
+
+UP_ADDR = _F("maintainer", "@", "upstream-project", ".io")
+FORK_ADDR = _F("operator", "@", "fork-deployment", ".io")
+UP_GUIDE = f"# Guide\n\nQuestions go to {UP_ADDR}.\n"
+
+
+def _sync_with_guide(tmp_path, monkeypatch, fork_guide, extra=None, up_extra=None, allow_filter=False):
+    """Upstream publishes docs/guide.md holding UP_ADDR. The fork's sync PR
+    carries its own edit of that file."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    for rel, body in (up_extra or {}).items():
+        _write(str(up), rel, body)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    if allow_filter:
+        ugit("config", "uploadpack.allowFilter", "true")
+        ugit("config", "uploadpack.allowAnySHA1InWant", "true")
+    _write(str(fork), "sanitize.config.json", '{"sensitive_prefixes":["notes/"]}')
+    if fork_guide is not None:
+        _write(str(fork), "docs/guide.md", fork_guide)
+    for rel, body in (extra or {}).items():
+        _write(str(fork), rel, body)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    dest = _sync_env(monkeypatch, tmp_path, "file://" + str(up) if allow_filter else up)
+    return up, fork, git, dest
+
+
+def test_upstream_value_in_a_hand_edited_upstream_file_is_excused_and_listed(
+        tmp_path, monkeypatch, capsys):
+    _up, fork, _git, _d = _sync_with_guide(tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n")
+    assert cs.main(["--diff", "--deterministic-only"], root=str(fork)) == 1   # pr mode: no excuse
+    capsys.readouterr()
+    assert _sync(fork) == 0
+    out = capsys.readouterr().out
+    assert "EXCUSED-BY-UPSTREAM docs/guide.md:" in out and "  - email: " in out
+    assert "1 layer-1 hit(s) excused by upstream, 0 remaining" in out
+    assert UP_ADDR not in out                                   # masked like any hit
+
+
+def test_fork_added_secret_in_a_hand_edited_upstream_file_still_fails(
+        tmp_path, monkeypatch, capsys):
+    body = UP_GUIDE + f"\nOur operator: {FORK_ADDR}\nA pasted token {GH_PAT_P}\n"
+    _up, fork, _git, _d = _sync_with_guide(tmp_path, monkeypatch, body)
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "1 layer-1 hit(s) excused by upstream, 2 remaining" in out
+    block = out.split("SECRET/PII docs/guide.md:", 1)[1]
+    assert "email" in block and "github-token" in block
+
+
+def test_upstream_value_is_not_excused_at_another_path(tmp_path, monkeypatch):
+    """Path-scoped twice over: not in a fork-only file, and not in a different
+    upstream file that never held the value."""
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, None, extra={"fork/contacts.md": f"ask {UP_ADDR}\n"})
+    assert _sync(fork) == 1
+
+
+def test_upstream_value_from_another_upstream_file_is_not_excused(tmp_path, monkeypatch, capsys):
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, None,
+        up_extra={"lib/other.py": "print('other')\n"},
+        extra={"lib/other.py": f"print('other')  # ask {UP_ADDR}\n"})
+    assert _sync(fork) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_value_only_a_fork_file_holds_is_not_excused(tmp_path, monkeypatch):
+    _up, fork, _git, _d = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n",
+        extra={"fork/a.md": f"{FORK_ADDR}\n", "fork/b.md": f"{FORK_ADDR}\n"})
+    assert _sync(fork) == 1
+
+
+def test_upstream_excuse_is_exact_and_case_sensitive(tmp_path, monkeypatch):
+    for i, variant in enumerate((UP_ADDR.upper(), "x" + UP_ADDR, UP_ADDR[1:])):
+        sub = tmp_path / f"case{i}"
+        sub.mkdir()
+        _up, fork, _git, _d = _sync_with_guide(sub, monkeypatch, f"# Guide\n\nAsk {variant}.\n")
+        assert _sync(fork) == 1, variant
+
+
+def _sync_with_fixture(tmp_path, monkeypatch, fork_fixture, extra=None):
+    """Upstream publishes tests/fixture.txt holding a token-shaped placeholder
+    (GH_PAT_P). The fork's sync PR carries its own edit of that file."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    if fork_fixture is not None:
+        _write(str(fork), "tests/fixture.txt", fork_fixture)
+    for rel, body in (extra or {}).items():
+        _write(str(fork), rel, body)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    return fork
+
+
+def test_upstream_token_in_a_hand_edited_upstream_file_is_excused_loudly(
+        tmp_path, monkeypatch, capsys):
+    """Upstream already publishes the value at this path, so the fork's copy
+    discloses nothing new. It is excused, and said so on every run."""
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + "fork line\n")
+    assert _sync(fork) == 0
+    out = capsys.readouterr().out
+    assert "EXCUSED-BY-UPSTREAM (credential-shaped) tests/fixture.txt:" in out
+    assert "  - github-token: " in out
+    assert "::warning file=tests/fixture.txt,title=Credential-shaped value excused by upstream::" in out
+    assert "upstream-sync: 0 layer-1 hit(s) excused by upstream, 0 remaining" in out
+    assert "upstream-sync: 1 credential-shaped hit(s) excused by upstream" in out
+    assert GH_PAT_P not in out
+
+
+def test_fork_added_token_beside_an_upstream_token_still_fails(tmp_path, monkeypatch, capsys):
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + f"ours {GH_PAT_U}\n")
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "upstream-sync: 1 credential-shaped hit(s) excused by upstream" in out
+    assert "SECRET/PII tests/fixture.txt:\n  - github-token: " in out
+
+
+def test_upstream_token_at_another_path_still_fails(tmp_path, monkeypatch, capsys):
+    """Neither in a fork-only file nor in a different upstream file."""
+    fork = _sync_with_fixture(tmp_path, monkeypatch, None, extra={"fork/copy.txt": f"x {GH_PAT_P}\n"})
+    assert _sync(fork) == 1
+    sub = tmp_path / "other"
+    sub.mkdir()
+    fork = _sync_with_fixture(sub, monkeypatch, None,
+                              extra={"lib/a.py": f"print('upstream a, second release')  # {GH_PAT_P}\n"})
+    assert _sync(fork) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_upstream_token_is_never_excused_outside_upstream_sync_mode(tmp_path, monkeypatch, capsys):
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + "fork line\n")
+    assert cs.main(["--diff", "--deterministic-only"], root=str(fork)) == 1
+    assert cs.main(["--all", "--deterministic-only"], root=str(fork)) == 1
+    assert cs.main(["--deterministic-only", "tests/fixture.txt"], root=str(fork)) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_fragment_or_case_changed_upstream_token_still_fails(tmp_path, monkeypatch, capsys):
+    swapped = GH_PAT_P[:4] + GH_PAT_P[4:].swapcase()
+    assert GH_SHORT in GH_PAT_P and GH_SHORT != GH_PAT_P
+    for i, variant in enumerate((GH_SHORT, swapped)):
+        sub = tmp_path / f"v{i}"
+        sub.mkdir()
+        fork = _sync_with_fixture(sub, monkeypatch, f"fixture token: {variant}\n")
+        assert _sync(fork) == 1, i
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_fixture_skip_paths_still_report_tokens_in_upstream_sync_mode(tmp_path, monkeypatch):
+    """The excuse comes from upstream's bytes alone. skip_paths give no more
+    than they do in any other mode."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "sanitize.config.json",
+           '{"sensitive_prefixes":["docs/"],"deterministic":{"skip_paths":["tests/"]}}')
+    git("add", "-A"); git("commit", "-qm", "config"); git("branch", "-f", "main")
+    _write(str(fork), "tests/ours.txt", f"token {GH_PAT_P}\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+
+
+def test_upstream_excuse_reads_every_version_the_path_has_had(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    _write(str(up), "docs/guide.md", "# Guide\n\nNo contact now.\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "drop contact")
+    _write(str(fork), "docs/guide.md", UP_GUIDE + "\nFork note.\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 0
+
+
+def test_upstream_excuse_never_covers_a_symlink(tmp_path, monkeypatch):
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/contact", f"{UP_ADDR}\n")
+    ugit("add", "-A"); ugit("commit", "-qm", "contact")
+    os.makedirs(str(fork / "docs"))
+    os.symlink(UP_ADDR, str(fork / "docs" / "contact"))
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    assert _sync(fork) == 1
+
+
+def test_upstream_excuse_does_not_touch_the_semantic_layer(tmp_path, monkeypatch, capsys):
+    """A hand-edited upstream file under a sensitive prefix is still reviewed,
+    and a semantic flag on it stands whatever upstream publishes."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    ugit = lambda *a: subprocess.run(["git", "-C", str(up), *a], check=True,  # noqa: E731
+                                     capture_output=True)
+    _write(str(up), "docs/guide.md", UP_GUIDE)
+    ugit("add", "-A"); ugit("commit", "-qm", "guide")
+    _write(str(fork), "docs/guide.md", UP_GUIDE + "\nFork note.\n")
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    client = _FakeClient('{"flagged": true, "reasons": ["names one deployment"]}')
+    rc = cs.main(["--upstream-sync", "--require-semantic"], root=str(fork),
+                 client_factory=lambda: client)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "EXCUSED-BY-UPSTREAM docs/guide.md:" in out and "FLAGGED docs/guide.md:" in out
+
+
+def test_upstream_excuse_fetches_the_blobs_a_filtered_fetch_left_out(tmp_path, monkeypatch, capsys):
+    _up, fork, _git, dest = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n", allow_filter=True)
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    listed = subprocess.run(["git", "--git-dir", dest, "ls-tree", "-r", cs.UPSTREAM_LOCAL_REF,
+                             "--", "docs/guide.md"], check=True, capture_output=True, text=True).stdout
+    oid = listed.split()[2]
+    assert subprocess.run(["git", "--git-dir", dest, "cat-file", "-e", oid], env=env,
+                          capture_output=True).returncode != 0      # the filter really applied
+    assert _sync(fork) == 0
+    assert "1 layer-1 hit(s) excused by upstream, 0 remaining" in capsys.readouterr().out
+
+
+def test_upstream_excuse_fails_closed_when_upstream_blobs_cannot_be_read(
+        tmp_path, monkeypatch, capsys):
+    up, fork, _git, dest = _sync_with_guide(
+        tmp_path, monkeypatch, UP_GUIDE + "\nFork note.\n", allow_filter=True)
+    import shutil
+    shutil.rmtree(str(up))                                          # upstream is gone
+    assert _sync(fork) == 2
+    assert "ERROR: upstream-sync:" in capsys.readouterr().out
+
+def test_workflow_never_interpolates_upstream_inputs_into_a_script():
+    """The upstream inputs are data. They reach a step through env only."""
+    wf = _gate_workflow()
+    body = wf.split("\njobs:", 1)[1]
+    for line in body.splitlines():
+        if "inputs.upstream_" in line:
+            assert re.match(r"^\s+SANITIZE_UPSTREAM_(REPO|REF): \$\{\{ inputs\.upstream_(repo|ref) \}\}$",
+                            line), line
+
+
+def test_workflow_upstream_sync_mode_fetches_and_never_skips():
+    wf = _gate_workflow()
+    assert "upstream-sync)" in wf                      # a known mode in the input check
+    assert "--fetch-upstream" in wf and "--upstream-sync" in wf
+    job = wf.split("\n  sanitize:", 1)[1]
+    assert "\n    if:" not in job                      # the job always runs and reports
+
+
+def test_workflow_gate_ref_default_matches_the_script_version():
+    wf = _gate_workflow()
+    assert f"default: sanitization-gate-v{cs.GATE_VERSION}\n" in wf
+    assert cs.GATE_VERSION == "1.2.0"

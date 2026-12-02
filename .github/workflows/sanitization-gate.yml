@@ -11,7 +11,7 @@ name: sanitization-gate
 #
 #   jobs:
 #     sanitization:
-#       uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.1
+#       uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
 #       with:
 #         mode: pr            # or full-tree (scheduled / release audits)
 #       secrets:
@@ -70,18 +70,86 @@ name: sanitization-gate
 #   mode: full-tree → every tracked file. The backstop for anything no PR touched
 #                     (renames, merges, out-of-band edits), and the only honest
 #                     audit of a release, because a release is a tree, not a diff.
+#   mode: upstream-sync → for a fork's pull request that merges its upstream
+#                     project. The same PR range as mode: pr, minus every file
+#                     whose bytes the upstream project has published at the same
+#                     path. Both layers then judge what is left, with the BASE
+#                     config, exactly as in mode: pr.
+#
+# UPSTREAM-SYNC MODE. A sync PR carries thousands of upstream files, and layer 1
+# reports upstream's own fixtures and docs in them. Skipping the gate for such a
+# PR leaves a required check that never reports, and leaves the fork's own edits
+# in the merge unjudged. This mode keeps the gate running on everything the fork
+# wrote:
+#
+#   jobs:
+#     sanitize:                       # no job-level `if`: the check always reports
+#       uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
+#       with:
+#         mode: ${{ startsWith(github.head_ref, 'upstream-sync-') && 'upstream-sync' || 'pr' }}
+#         upstream_repo: example-owner/example-project   # the project this fork syncs from
+#         upstream_ref: main                             # its default branch
+#       secrets:
+#         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+#
+# A file is left out only when the bytes in the checkout equal a blob that some
+# commit reachable from upstream_ref carries at the same path. A file the fork
+# added, a file edited by hand while resolving the merge, and upstream bytes
+# copied to another path all differ, so they are scanned. Renames are not
+# followed. A symlink is always scanned.
+#
+# A file the fork edits is scanned whole. A layer-1 hit in it is excused only
+# when upstream publishes the exact same value, as the same class of hit, in a
+# version of the file at the same path. Never at another path, never in a file
+# only the fork has, never for a symlink, and never in layer 2. Each excused hit
+# is listed in the log with its path and class, and counted. Provider tokens,
+# JWTs and keys follow the same rule: upstream already publishes the value at
+# that path, so the fork's copy discloses nothing new, and one the fork adds
+# still fails. Those are listed apart, each with a warning annotation, and
+# counted on their own line.
+#
+# A branch name may choose this mode, and that is safe: the mode can only leave
+# out bytes that the upstream repository already serves in public. The PR author
+# chooses the branch name and nothing else. upstream_repo and upstream_ref are
+# fixed in the caller workflow, and the pull request cannot change which upstream
+# history counts.
+#
+# upstream_ref is a branch or tag NAME in upstream_repo. Name the upstream default
+# branch: every release tag cut from it is reachable from it, so one fixed value
+# serves every sync PR and nothing has to be derived from the branch name. A
+# commit id is refused, because a hosting service can serve a commit by id
+# through a repository that never published it on a branch or tag. Matching the
+# whole history means bytes upstream publishes after the sync, and bytes upstream
+# published once and later removed, are left out too. Both are public upstream
+# content. A release cut from a branch that never merges into the named one is
+# not matched; name that branch or its tag for such a sync.
+#
+# The workflow fetches the upstream history itself, over public https with no
+# credentials: commits and trees, plus the contents of only those upstream file
+# versions a hit has to be checked against. The
+# upstream repository must be public. If the inputs are not a plain owner/name
+# and ref name, or the ref does not resolve, or the fetch fails, the run FAILS.
+# It never falls back to skipping, and never to a narrower scan.
 
 on:
   workflow_call:
     inputs:
       mode:
-        description: "pr (diff-only, needs a pull_request event) or full-tree"
+        description: "pr (diff-only, needs a pull_request event), upstream-sync (pr minus files identical to upstream, needs upstream_repo and upstream_ref) or full-tree"
         type: string
         default: pr
       gate_ref:
         description: "Ref of cyborg-garden/swarm-map to take the gate script from. Leave the default: it matches the tag this workflow was called at."
         type: string
-        default: sanitization-gate-v1.1.1
+        default: sanitization-gate-v1.2.0
+      upstream_repo:
+        description: "mode upstream-sync only: the public GitHub repository this fork syncs from, as owner/name. Ignored in other modes."
+        type: string
+        default: ""
+      upstream_ref:
+        description: "mode upstream-sync only: a branch or tag name in upstream_repo, normally its default branch. Never a commit id. Ignored in other modes."
+        type: string
+        default: ""
       python_version:
         type: string
         default: "3.12"
@@ -118,8 +186,13 @@ jobs:
                 echo "::error::mode=pr needs a pull_request event (got '$EVENT'). Use mode: full-tree for push, schedule, tag and dispatch runs."
                 exit 2
               fi ;;
+            upstream-sync)
+              if [ "$EVENT" != "pull_request" ]; then
+                echo "::error::mode=upstream-sync needs a pull_request event (got '$EVENT')."
+                exit 2
+              fi ;;
             full-tree) ;;
-            *) echo "::error::mode must be 'pr' or 'full-tree' (got '$MODE')"; exit 2 ;;
+            *) echo "::error::mode must be 'pr', 'upstream-sync' or 'full-tree' (got '$MODE')"; exit 2 ;;
           esac
 
       - name: Check out the repository under review
@@ -225,14 +298,38 @@ jobs:
           GATE_DIR: ${{ steps.gate.outputs.dir }}
         run: python "$GATE_DIR/check_sanitization.py" --check-config
 
+      # upstream-sync mode only. The two inputs are data: they reach the script
+      # through env and are validated there, never interpolated into a command.
+      # Any failure here is a red step. There is no fallback.
+      - name: Fetch the upstream history (upstream-sync mode, fails closed)
+        if: inputs.mode == 'upstream-sync'
+        env:
+          GATE_DIR: ${{ steps.gate.outputs.judge }}
+          SANITIZE_UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          SANITIZE_UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          SANITIZE_UPSTREAM_GIT_DIR: ${{ runner.temp }}/sanitization-upstream.git
+        run: python "$GATE_DIR/check_sanitization.py" --fetch-upstream
+
       - name: Resolve scan scope
         id: scope
         env:
           MODE: ${{ inputs.mode }}
           BASE_REF: ${{ github.base_ref }}
+          GATE_DIR: ${{ steps.gate.outputs.judge }}
+          SANITIZE_UPSTREAM_GIT_DIR: ${{ runner.temp }}/sanitization-upstream.git
         run: |
           set -euo pipefail
-          if [ "$MODE" = "pr" ]; then
+          if [ "$MODE" = "upstream-sync" ]; then
+            git rev-parse --verify --quiet "origin/${BASE_REF}^{commit}" >/dev/null \
+              || { echo "::error::origin/${BASE_REF} is not in the checkout"; exit 2; }
+            echo "args=--upstream-sync" >> "$GITHUB_OUTPUT"
+            echo "base=origin/${BASE_REF}" >> "$GITHUB_OUTPUT"
+            SANITIZE_BASE_REF="origin/${BASE_REF}" python "$GATE_DIR/check_sanitization.py" \
+              --upstream-sync --scope-only | tee "$RUNNER_TEMP/sanitization-scope.txt"
+            line="$(grep -m1 '^upstream-sync scope: ' "$RUNNER_TEMP/sanitization-scope.txt")"
+            echo "::notice title=Upstream-sync scope::$line"
+            { echo "### Upstream-sync scope"; echo "$line"; } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$MODE" = "pr" ]; then
             # No `git fetch` anywhere: the checkout keeps no credentials
             # (persist-credentials: false), so a fetch fails in a private repo.
             # fetch-depth 0 already brought every branch, including the base.
@@ -285,6 +382,7 @@ jobs:
           GATE_DIR: ${{ steps.gate.outputs.judge }}
           SANITIZE_BASE_REF: ${{ steps.scope.outputs.base }}
           SANITIZE_CONFIG: ${{ steps.cfg.outputs.path }}
+          SANITIZE_UPSTREAM_GIT_DIR: ${{ runner.temp }}/sanitization-upstream.git
           OPENROUTER_API_KEY: ""
         run: python "$GATE_DIR/check_sanitization.py" ${{ steps.scope.outputs.args }} --deterministic-only --require-config
 
@@ -296,6 +394,7 @@ jobs:
           GATE_DIR: ${{ steps.gate.outputs.judge }}
           SANITIZE_BASE_REF: ${{ steps.scope.outputs.base }}
           SANITIZE_CONFIG: ${{ steps.cfg.outputs.path }}
+          SANITIZE_UPSTREAM_GIT_DIR: ${{ runner.temp }}/sanitization-upstream.git
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: python "$GATE_DIR/check_sanitization.py" ${{ steps.scope.outputs.args }} --require-semantic --require-config
 

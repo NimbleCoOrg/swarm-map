@@ -37,9 +37,10 @@ each quietly missing a protection another still had.
 ```yaml
 jobs:
   sanitization:
-    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.1
+    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
     with:
-      mode: pr          # pull_request runs; full-tree for schedule / dispatch / release audits
+      mode: pr          # pull_request runs; full-tree for schedule / dispatch / release audits;
+                        # upstream-sync for a fork's sync PRs (see below)
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 ```
@@ -51,6 +52,147 @@ fails before it starts and no check appears on the PR, so the PR can look green.
 Require `<caller job id> / sanitize` (for the caller above: `sanitization / sanitize`)
 on the default branch. `pull_request_target` is refused: it would scan the base
 branch with the secret exposed.
+
+## Upstream-sync pull requests in a fork
+
+A fork that merges its upstream project opens pull requests carrying thousands
+of upstream files. Layer 1 reports upstream's own fixtures and docs in them, so
+`mode: pr` is red on every sync. Skipping the gate for those pull requests is
+worse: a skipped caller job never reports the required check, and the fork's own
+edits in the merge go unjudged.
+
+`mode: upstream-sync` scans the same PR range as `mode: pr`, minus every file
+whose bytes the upstream project has published at the same path. Both layers
+judge what is left, with the base commit's config, exactly as in `mode: pr`.
+
+```yaml
+jobs:
+  sanitize:             # no job-level `if`: the check always runs and reports
+    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
+    with:
+      mode: ${{ startsWith(github.head_ref, 'upstream-sync-') && 'upstream-sync' || 'pr' }}
+      upstream_repo: example-owner/example-project   # the project this fork syncs from
+      upstream_ref: main                             # its default branch
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+```
+
+A caller that also runs on `workflow_dispatch` or `push` selects `full-tree`
+for those events first. The two upstream inputs are ignored outside
+`upstream-sync` mode, so they can stay in the file for every run.
+
+### What is left out, and what is scanned
+
+A file is left out when the bytes in the checkout equal a blob that some commit
+reachable from `upstream_ref` carries at the same path. Everything else in the
+PR range is scanned in full:
+
+| File in the PR range | Result |
+|---|---|
+| Same bytes as upstream at the same path | not scanned |
+| Upstream file with any edit, even one byte | scanned |
+| File the fork added | scanned |
+| Upstream bytes copied or renamed to another path | scanned |
+| Symlink | scanned |
+
+### Upstream values in a file the fork edits
+
+A file the fork edits is scanned whole, upstream's lines included. A layer-1 hit
+in such a file is excused when upstream publishes the same value in a version of
+the file at the same path. Every limit below holds at once:
+
+- Same path only. A value upstream publishes in another file is not excused.
+- The exact matched value, byte for byte and case-sensitive, found as the same
+  class of hit when the scanner reads upstream's version. A fragment of a longer
+  upstream string does not count.
+- Any version of that path reachable from `upstream_ref`, matching the rule for
+  whole files.
+- Only a path upstream has had as a regular file. A file only the fork has, and
+  a symlink, get no excuse.
+- Layer 1 only. Layer 2 reviews the file as usual.
+- `upstream-sync` mode only. No other mode excuses anything this way.
+
+Everything else in the file fails as usual: a secret or an address the fork adds
+to an upstream file is not in upstream's versions, so it is reported.
+
+Each excused hit is printed, masked, with its path and class, followed by a
+count:
+
+```
+EXCUSED-BY-UPSTREAM docs/guide.md:
+  - email: mainta…
+upstream-sync: 1 layer-1 hit(s) excused by upstream, 0 remaining
+```
+
+Provider tokens, JWTs and key material follow the same rule. Upstream already
+publishes the value at that path, so the fork's copy discloses nothing new, and
+a credential-shaped value the fork adds is in no upstream version and still
+fails. These are reported apart from the rest so a reviewer sees them on every
+sync: each one prints under its own heading, carries a warning annotation on
+the run, and is counted on its own line.
+
+```
+EXCUSED-BY-UPSTREAM (credential-shaped) docs/setup.md:
+  - slack-token: xoxb-y…
+upstream-sync: 1 credential-shaped hit(s) excused by upstream (each carries a warning above)
+```
+
+`skip_paths` and the config self-allow never excuse these classes, in this mode
+or any other.
+
+A hit that remains is handled as in any pull request: see "When the gate flags
+your change".
+
+The run prints one line with the three counts, and shows it on the run summary:
+
+```
+upstream-sync scope: 4120 file(s) in the PR range, 4087 identical to upstream and not scanned, 33 scanned
+```
+
+### Why a branch name may choose this mode
+
+The mode can only leave out bytes that the upstream repository already serves in
+public, so choosing it never hides anything the fork wrote. A pull request
+author controls the branch name and nothing else: `upstream_repo` and
+`upstream_ref` are fixed in the caller workflow, which sits under the same
+review and required checks as every other workflow.
+
+### Choosing `upstream_ref`
+
+Name the upstream default branch. Every release tag cut from that branch is
+reachable from it, so one fixed value serves every sync pull request, whether it
+merges a tag or the branch tip, and nothing is derived from the branch name.
+
+Three consequences of matching the whole history of that ref:
+
+- Bytes upstream publishes after the sync was prepared are left out too.
+- Bytes upstream published once and later removed are left out too.
+- A release cut from a branch that never merges into the named one is not
+  matched, and its files are scanned. Name that branch or its tag for such a sync.
+
+The first two are upstream's public content either way.
+
+`upstream_ref` is a branch or tag name. A commit id is refused: a hosting
+service can serve a commit by id through a repository that never published it on
+a branch or tag, so an id does not prove the upstream project published the
+content. `upstream_repo` is a public GitHub `owner/name`, and never the
+repository under review.
+
+### Failing closed
+
+The workflow fetches the upstream history itself, over public https with no
+credentials. It fetches commits and trees first, because blob ids are enough to
+compare whole files, and then the contents of only those upstream versions it
+needs to check a hit against. The run fails, with no fallback to skipping or to a narrower scan, when:
+
+- `upstream_repo` or `upstream_ref` is empty or is not a plain name;
+- the ref is not a branch or tag in the upstream repository;
+- the fetch fails or times out;
+- an upstream version needed to check a hit cannot be read;
+- the event is not `pull_request`.
+
+Both inputs reach the gate as environment values and are validated there. They
+are never interpolated into a shell command.
 
 ## Releasing a new version
 
@@ -98,6 +240,7 @@ the change by itself. The judgement still has to happen.
 | | Layer 1 | Layer 2 |
 |---|---|---|
 | Scope | every changed file | files under `sensitive_prefixes`, plus top-level `*.md` |
+| Scope in `upstream-sync` mode | every changed file not identical to upstream | the same files, minus those identical to upstream |
 | Credential needed | no | yes |
 | A hit means | hard fail, remove it | human review |
 
@@ -173,6 +316,16 @@ python scripts/check_sanitization.py --all --deterministic-only   # whole tree
 SANITIZE_BASE_REF=origin/main python scripts/check_sanitization.py --diff   # the PR range
 python scripts/check_sanitization.py path/to/file.md              # both layers
 python scripts/check_sanitization.py --check-config               # validate sanitize.config.json
+```
+
+The upstream-sync scope, on a checkout of the sync branch:
+
+```
+export SANITIZE_UPSTREAM_REPO=example-owner/example-project SANITIZE_UPSTREAM_REF=main
+export SANITIZE_UPSTREAM_GIT_DIR=/tmp/upstream.git SANITIZE_BASE_REF=origin/main
+python scripts/check_sanitization.py --fetch-upstream                 # commits and trees only
+python scripts/check_sanitization.py --upstream-sync --scope-only     # counts and the files to scan
+python scripts/check_sanitization.py --upstream-sync --deterministic-only
 ```
 
 `SANITIZE_ROOT=/path/to/repo` scans another checkout.
