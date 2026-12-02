@@ -54,9 +54,21 @@ export function restartFailureMessage(
 }
 
 /**
+ * Client side: the server's message when a restart was refused (409) because
+ * the agent is mid-task, else null. The caller shows it and offers to resend
+ * the restart with `force: true`.
+ */
+export function busyRefusal(status: number, body: unknown): string | null {
+  const b = body as { busy?: unknown; error?: unknown } | null
+  if (status !== 409 || b?.busy !== true) return null
+  return typeof b.error === 'string' ? b.error : 'This agent is mid-task.'
+}
+
+/**
  * Client side: ask for a restart and report whether it started. A 409 means a
  * restart of this agent was already under way: `alreadyRestarting` is set, and
- * the caller decides whether that restart can have picked up its change.
+ * the caller decides whether that restart can have picked up its change. A 409
+ * for an agent that is mid-task is a restart that did not start.
  */
 export async function requestRestart(
   harnessId: string,
@@ -69,8 +81,10 @@ export async function requestRestart(
       body: JSON.stringify({ mode }),
     })
     if (res.ok) return { ok: true, alreadyRestarting: false }
-    if (res.status === 409) return { ok: true, alreadyRestarting: true }
     const body = await res.json().catch(() => null)
+    const busy = busyRefusal(res.status, body)
+    if (busy) return { ok: false, error: busy }
+    if (res.status === 409) return { ok: true, alreadyRestarting: true }
     return { ok: false, error: (body as { error?: string } | null)?.error ?? `Restart failed (${res.status})` }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error' }

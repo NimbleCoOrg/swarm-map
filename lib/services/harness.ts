@@ -11,6 +11,7 @@ import { installPackToDir, type PackInstallResult } from './pack-install'
 import type { ConfigService } from './config'
 import { getCostToday, getInvocationsToday } from './usage'
 import { markRestarting, isRestarting, clearRestarting } from './restart-tracker'
+import { detectAgentActivity, type AgentActivity } from './agent-activity'
 import { installBaselineTemplates, provisionBasePackage } from './templates'
 import { defaultEnabledPlugins, type InstallResult } from './artifacts-manifest'
 import type { SyncResult } from './artifacts-sync'
@@ -961,6 +962,30 @@ export function agentDataDirForName(name: string): string {
   return name === 'personal' ? path.join(home, '.hermes') : path.join(home, '.hermes-' + name)
 }
 
+// How much of agent.log the busy check reads: enough lines to span the busy
+// threshold on a chatty agent. tailLogFile caps the bytes read.
+const ACTIVITY_TAIL_LINES = 2000
+
+/**
+ * Whether the agent is mid-turn, from the tail of its agent.log (located the
+ * way the logs route locates it). Not busy whenever it cannot tell: another
+ * runtime, or a log that is missing, empty or unreadable. The check must
+ * never be the reason an agent cannot be restarted.
+ */
+export function readAgentActivity(
+  harness: Pick<Harness, 'name' | 'runtime' | 'serviceName'>,
+  now: number = Date.now(),
+): AgentActivity {
+  if (harness.runtime !== 'hermes') return { busy: false, lastActivityAt: null }
+  const containerName = harness.serviceName
+    ? harness.name === 'personal'
+      ? 'hermes-personal'
+      : `hermes-${harness.name}`
+    : harness.name
+  const dataDir = guessDataDir(harness.serviceName ?? harness.name, containerName)
+  return detectAgentActivity(tailLogFile(path.join(dataDir, 'logs', 'agent.log'), ACTIVITY_TAIL_LINES), now)
+}
+
 // Read the last N lines of a log file without slurping the whole thing.
 // Reads a bounded window from the END of the file (capped) so a multi-MB
 // gateway.log never lands entirely in memory. Returns '' if the file is
@@ -1454,7 +1479,14 @@ export class HarnessService {
     return harness ? this.resolveComposeTarget(harness) : undefined
   }
 
-  restart(id: string, mode: RestartMode): void {
+  /** Whether the agent is mid-turn. See readAgentActivity. */
+  activity(id: string): AgentActivity {
+    const harness = this.get(id)
+    return harness ? readAgentActivity(harness) : { busy: false, lastActivityAt: null }
+  }
+
+  /** `forced` marks the audit entry of a restart that went ahead on a busy agent. */
+  restart(id: string, mode: RestartMode, opts: { forced?: boolean } = {}): void {
     const harness = this.get(id)
     const target = harness && this.resolveComposeTarget(harness)
     if (!target) {
@@ -1482,7 +1514,12 @@ export class HarnessService {
       })
       throw err
     }
-    this.audit.append({ who: 'admin', what: `restart:${mode}`, target: harness!.name })
+    this.audit.append({
+      who: 'admin',
+      what: `restart:${mode}`,
+      target: harness!.name,
+      ...(opts.forced ? { meta: { forced: true } } : {}),
+    })
   }
 
   /**
@@ -2469,21 +2506,36 @@ If this is your very first startup ever, introduce yourself briefly in your home
     }
   }
 
-  restartRunning(): { restarted: string[]; errors: Record<string, string> } {
+  /**
+   * Quick-restart every running agent. A busy agent (see readAgentActivity) is
+   * skipped and listed in `skipped`, unless `force` is set.
+   */
+  restartRunning(opts: { force?: boolean } = {}): { restarted: string[]; skipped: string[]; errors: Record<string, string> } {
     const running = this.list().filter((h) => h.status === 'running')
     const restarted: string[] = []
+    const skipped: string[] = []
     const errors: Record<string, string> = {}
     for (const harness of running) {
       try {
         if (harness.composeFile && harness.serviceName) {
+          const busy = readAgentActivity(harness).busy
+          if (busy && !opts.force) {
+            skipped.push(harness.id)
+            continue
+          }
           this.docker.restart(harness.composeFile, harness.serviceName, 'quick')
           restarted.push(harness.id)
-          this.audit.append({ who: 'admin', what: 'restart:quick', target: harness.name })
+          this.audit.append({
+            who: 'admin',
+            what: 'restart:quick',
+            target: harness.name,
+            ...(busy ? { meta: { forced: true } } : {}),
+          })
         }
       } catch (err) {
         errors[harness.id] = err instanceof Error ? err.message : String(err)
       }
     }
-    return { restarted, errors }
+    return { restarted, skipped, errors }
   }
 }

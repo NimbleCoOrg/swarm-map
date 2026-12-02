@@ -5,7 +5,7 @@
  * as "restarting".
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { failedRestarts, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
+import { busyRefusal, failedRestarts, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -71,6 +71,11 @@ describe('requestRestart', () => {
     expect(await requestRestart('h_a', 'recreate')).toEqual({ ok: true, alreadyRestarting: true })
   })
 
+  it('reports a refusal for a busy agent as a failure, not as a restart under way', async () => {
+    respond(409, { error: 'This agent is mid-task', busy: true })
+    expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'This agent is mid-task' })
+  })
+
   it('reports the server error when the restart fails', async () => {
     respond(500, { error: 'no compose file' })
     expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'no compose file' })
@@ -79,5 +84,17 @@ describe('requestRestart', () => {
   it('reports a network failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline') }))
     expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'offline' })
+  })
+})
+
+describe('busyRefusal', () => {
+  it('returns the message of a 409 that says the agent is busy', () => {
+    expect(busyRefusal(409, { error: 'This agent is mid-task', busy: true })).toBe('This agent is mid-task')
+  })
+
+  it('returns null for any other response', () => {
+    expect(busyRefusal(409, { error: 'Restart already in progress' })).toBeNull()
+    expect(busyRefusal(500, { error: 'boom', busy: true })).toBeNull()
+    expect(busyRefusal(409, null)).toBeNull()
   })
 })

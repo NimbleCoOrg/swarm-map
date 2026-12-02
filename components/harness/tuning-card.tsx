@@ -4,6 +4,7 @@
 import { useState, useEffect } from 'react'
 import { Brain, Loader2, Save, RotateCw } from 'lucide-react'
 import { toast } from 'sonner'
+import { busyRefusal } from '@/lib/restart-outcome'
 import type { TuningKey, TuningSpec, TuningValues } from '@/lib/services/tuning-writer'
 
 const LABELS: Record<TuningKey, { label: string; hint: string }> = {
@@ -82,18 +83,21 @@ export function TuningCard({ harnessId }: Props) {
     }
   }
 
-  async function handleRestart() {
+  async function handleRestart(force = false) {
     setRestarting(true)
     try {
       const res = await fetch(`/api/harnesses/${harnessId}/restart`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'quick' }),
+        body: JSON.stringify(force ? { mode: 'quick', force: true } : { mode: 'quick' }),
       })
       const data = await res.json()
+      const busy = busyRefusal(res.status, data)
       if (res.ok) {
         toast.success('Harness restarted')
         setSaved(false)
+      } else if (busy) {
+        toast.error(busy, { action: { label: 'Restart anyway', onClick: () => handleRestart(true) } })
       } else {
         toast.error(data.error || 'Restart failed')
       }
@@ -151,7 +155,7 @@ export function TuningCard({ harnessId }: Props) {
           )}
           {saved && !dirty && (
             <button
-              onClick={handleRestart}
+              onClick={() => handleRestart()}
               disabled={restarting}
               className="flex items-center gap-2 px-4 py-2 text-sm rounded-md border border-[var(--border)] text-[var(--foreground)] hover:bg-[var(--surface)] disabled:opacity-50"
             >

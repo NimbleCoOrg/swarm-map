@@ -31,6 +31,14 @@ Restart modes (`POST /api/harnesses/:id/restart` with `{ mode }`):
 Every recreating mode stops the container before `up`, so the one-shot
 state-init service never copies SQLite files under a live writer.
 
+Every mode ends the turn a Hermes agent is in, and the agent does not resume
+it. While the agent is mid-task the endpoint refuses with 409 and `busy: true`,
+before anything is written or any container is touched. An agent counts as
+mid-task when its `agent.log` shows a model call or a finished tool in the last
+120 seconds. Wait for it to finish, or send `force: true` to restart anyway;
+the audit entry of a forced restart carries `forced: true`. A missing or
+unreadable log reads as idle, so the check never blocks a restart on its own.
+
 > A `rebuild` updates **code**, not artifacts. It does **not** re-run artifact
 > installation. New plugins and skills do not arrive via rebuild; use sync (below).
 

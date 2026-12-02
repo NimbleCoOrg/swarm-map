@@ -34,7 +34,7 @@ import { Switch } from '@/components/ui/switch'
 import { TIER_LABELS } from '@/lib/constants'
 import { ModelsTab, cascadeSaveConflict, type ModelConfig } from '@/components/harness/models-tab'
 import { BUDGET_HINT, BUDGET_LABEL } from '@/lib/budget-copy'
-import { failedRestarts, requestRestart, restartFailureMessage } from '@/lib/restart-outcome'
+import { busyRefusal, failedRestarts, requestRestart, restartFailureMessage } from '@/lib/restart-outcome'
 import { isDoorRuntime } from '@/lib/services/runtime-adapter'
 import { DoorAgentPage } from '@/components/harness/door-agent-page'
 
@@ -425,19 +425,22 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
     }
   }
 
-  async function handleSettingsRestart() {
+  async function handleSettingsRestart(force = false) {
     setSettingsRestarting(true)
     try {
       const res = await fetch(`/api/harnesses/${id}/restart`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'rebuild' }),
+        body: JSON.stringify(force ? { mode: 'rebuild', force: true } : { mode: 'rebuild' }),
       })
       const data = await res.json()
+      const busy = busyRefusal(res.status, data)
       if (res.ok) {
         toast.success('Harness restarted')
         setSettingsSaved(false)
         refetch()
+      } else if (busy) {
+        toast.error(busy, { action: { label: 'Restart anyway', onClick: () => handleSettingsRestart(true) } })
       } else {
         toast.error(data.error || 'Restart failed')
       }
@@ -506,7 +509,7 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
     purge: { loading: 'Purging…', success: 'Cache purged and harness restarted' },
   }
 
-  async function doRestart(mode: string) {
+  async function doRestart(mode: string, force = false) {
     const labels = ACTION_LABELS[mode] ?? { loading: 'Restarting…', success: `Harness restarted (${mode})` }
     const toastId = toast.loading(labels.loading)
     setActionLoading(mode)
@@ -514,9 +517,16 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
       const res = await fetch(`/api/harnesses/${id}/restart`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify(force ? { mode, force: true } : { mode }),
       })
-      if (!res.ok) throw new Error('Failed')
+      if (!res.ok) {
+        const busy = busyRefusal(res.status, await res.json().catch(() => null))
+        if (busy) {
+          toast.error(busy, { id: toastId, action: { label: 'Restart anyway', onClick: () => doRestart(mode, true) } })
+          return
+        }
+        throw new Error('Failed')
+      }
       toast.success(labels.success, { id: toastId })
       refetch()
     } catch {
@@ -1246,7 +1256,7 @@ function HermesHarnessDetailPage({ id }: { id: string }) {
                 )}
                 {settingsSaved && !settingsDirty && (
                   <button
-                    onClick={handleSettingsRestart}
+                    onClick={() => handleSettingsRestart()}
                     disabled={settingsRestarting}
                     className="flex items-center gap-2 px-4 py-2 text-sm rounded-md border border-[var(--border)] text-[var(--foreground)] hover:bg-[var(--surface)] disabled:opacity-50"
                   >

@@ -114,10 +114,10 @@ Calls need the `hsm_session` cookie from `POST /api/auth/login` with `{ "token":
 | `GET` | `/api/harnesses` | List agents with live Docker or door state |
 | `GET` | `/api/harnesses/:id` | One agent |
 | `GET` | `/api/harnesses/retired` | Stored rows under a retired or unknown runtime. `DELETE /api/harnesses/:id` forgets one |
-| `POST` | `/api/harnesses/:id/restart` | Restart (`{ mode: 'quick'\|'recreate'\|'rebuild'\|'purge' }`) |
+| `POST` | `/api/harnesses/:id/restart` | Restart (`{ mode: 'quick'\|'recreate'\|'rebuild'\|'purge', force? }`). Refuses with 409 and `busy: true`, and touches nothing, while a Hermes agent is mid-task: a restart ends the task and the agent does not resume it. Wait, or send `force: true` |
 | `POST` | `/api/harnesses/:id/stop` | Stop |
 | `POST` | `/api/harnesses/:id/start` | Start |
-| `POST` | `/api/harnesses/restart-running` | Quick-restart every running agent |
+| `POST` | `/api/harnesses/restart-running` | Quick-restart every running agent. Agents that are mid-task are left running and listed in `skipped`, unless the body is `{ force: true }` |
 | `GET` | `/api/harnesses/:id/logs` | Logs (`?lines=100`) |
 | `GET` | `/api/harnesses/:id/models` | Model cascade: `chain` (primary first, then the `fallback_providers` rows), `primaryEntry`, `primaryDuplicatedAsRow0`, raw `fallbackProviders` |
 | `PUT` | `/api/harnesses/:id/models` | Update the cascade (`{ chain: [...], expected_chain?: [...] }`, `chain[0]` is the primary). `{ cascade: [...] }` is still accepted. `{ fallback_providers: [...] }` rewrites the fallback rows only and answers 409 on a file with no primary |
