@@ -2032,12 +2032,16 @@ def test_upstream_sync_does_not_scan_a_file_identical_to_upstream(tmp_path, monk
 def test_upstream_sync_scans_a_file_one_byte_away_from_upstream(tmp_path, monkeypatch, capsys):
     up, fork, git = _upstream_and_fork(tmp_path)
     _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + " ")
+    _write(str(fork), "lib/a.py", f"print('upstream a, second release') # {GH_PAT_U}\n")
     git("add", "-A"); git("commit", "-qm", "sync")
     _sync_env(monkeypatch, tmp_path, up)
     assert _sync(fork) == 1
     out = capsys.readouterr().out
-    assert "1 file(s) in the PR range, 0 identical to upstream and not scanned, 1 scanned" in out
-    assert "tests/fixture.txt" in out
+    assert "2 file(s) in the PR range, 0 identical to upstream and not scanned, 2 scanned" in out
+    # Scanned, not left out: upstream's own token is found and excused by value,
+    # and the token the fork wrote one comment away from upstream's line fails.
+    assert "EXCUSED-BY-UPSTREAM (credential-shaped) tests/fixture.txt:" in out
+    assert "SECRET/PII lib/a.py:" in out and "SECRET/PII tests/fixture.txt:" not in out
 
 
 def test_upstream_sync_scans_a_fork_only_file(tmp_path, monkeypatch):
@@ -2144,7 +2148,7 @@ def test_upstream_sync_judges_the_bytes_on_disk_not_the_commit(tmp_path, monkeyp
     git("add", "-A"); git("commit", "-qm", "sync")
     _sync_env(monkeypatch, tmp_path, up)
     assert _sync(fork) == 0
-    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + "edited, not committed\n")
+    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + f"not committed: {GH_PAT_U}\n")
     assert _sync(fork) == 1
 
 
@@ -2355,16 +2359,84 @@ def test_upstream_excuse_is_exact_and_case_sensitive(tmp_path, monkeypatch):
         assert _sync(fork) == 1, variant
 
 
-def test_upstream_excuse_never_covers_provider_tokens_or_keys(tmp_path, monkeypatch, capsys):
-    """Same line the fixture skip_paths draw: a provider token or key in a file
-    the fork edits needs an exact, reviewed allow_substrings entry."""
+def _sync_with_fixture(tmp_path, monkeypatch, fork_fixture, extra=None):
+    """Upstream publishes tests/fixture.txt holding a token-shaped placeholder
+    (GH_PAT_P). The fork's sync PR carries its own edit of that file."""
     up, fork, git = _upstream_and_fork(tmp_path)
-    _write(str(fork), "tests/fixture.txt", UPSTREAM_FIXTURE + "fork line\n")
+    if fork_fixture is not None:
+        _write(str(fork), "tests/fixture.txt", fork_fixture)
+    for rel, body in (extra or {}).items():
+        _write(str(fork), rel, body)
+    git("add", "-A"); git("commit", "-qm", "sync")
+    _sync_env(monkeypatch, tmp_path, up)
+    return fork
+
+
+def test_upstream_token_in_a_hand_edited_upstream_file_is_excused_loudly(
+        tmp_path, monkeypatch, capsys):
+    """Upstream already publishes the value at this path, so the fork's copy
+    discloses nothing new. It is excused, and said so on every run."""
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + "fork line\n")
+    assert _sync(fork) == 0
+    out = capsys.readouterr().out
+    assert "EXCUSED-BY-UPSTREAM (credential-shaped) tests/fixture.txt:" in out
+    assert "  - github-token: " in out
+    assert "::warning file=tests/fixture.txt,title=Credential-shaped value excused by upstream::" in out
+    assert "upstream-sync: 0 layer-1 hit(s) excused by upstream, 0 remaining" in out
+    assert "upstream-sync: 1 credential-shaped hit(s) excused by upstream" in out
+    assert GH_PAT_P not in out
+
+
+def test_fork_added_token_beside_an_upstream_token_still_fails(tmp_path, monkeypatch, capsys):
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + f"ours {GH_PAT_U}\n")
+    assert _sync(fork) == 1
+    out = capsys.readouterr().out
+    assert "upstream-sync: 1 credential-shaped hit(s) excused by upstream" in out
+    assert "SECRET/PII tests/fixture.txt:\n  - github-token: " in out
+
+
+def test_upstream_token_at_another_path_still_fails(tmp_path, monkeypatch, capsys):
+    """Neither in a fork-only file nor in a different upstream file."""
+    fork = _sync_with_fixture(tmp_path, monkeypatch, None, extra={"fork/copy.txt": f"x {GH_PAT_P}\n"})
+    assert _sync(fork) == 1
+    sub = tmp_path / "other"
+    sub.mkdir()
+    fork = _sync_with_fixture(sub, monkeypatch, None,
+                              extra={"lib/a.py": f"print('upstream a, second release')  # {GH_PAT_P}\n"})
+    assert _sync(fork) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_upstream_token_is_never_excused_outside_upstream_sync_mode(tmp_path, monkeypatch, capsys):
+    fork = _sync_with_fixture(tmp_path, monkeypatch, UPSTREAM_FIXTURE + "fork line\n")
+    assert cs.main(["--diff", "--deterministic-only"], root=str(fork)) == 1
+    assert cs.main(["--all", "--deterministic-only"], root=str(fork)) == 1
+    assert cs.main(["--deterministic-only", "tests/fixture.txt"], root=str(fork)) == 1
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_fragment_or_case_changed_upstream_token_still_fails(tmp_path, monkeypatch, capsys):
+    swapped = GH_PAT_P[:4] + GH_PAT_P[4:].swapcase()
+    assert GH_SHORT in GH_PAT_P and GH_SHORT != GH_PAT_P
+    for i, variant in enumerate((GH_SHORT, swapped)):
+        sub = tmp_path / f"v{i}"
+        sub.mkdir()
+        fork = _sync_with_fixture(sub, monkeypatch, f"fixture token: {variant}\n")
+        assert _sync(fork) == 1, i
+    assert "EXCUSED-BY-UPSTREAM" not in capsys.readouterr().out
+
+
+def test_fixture_skip_paths_still_report_tokens_in_upstream_sync_mode(tmp_path, monkeypatch):
+    """The excuse comes from upstream's bytes alone. skip_paths give no more
+    than they do in any other mode."""
+    up, fork, git = _upstream_and_fork(tmp_path)
+    _write(str(fork), "sanitize.config.json",
+           '{"sensitive_prefixes":["docs/"],"deterministic":{"skip_paths":["tests/"]}}')
+    git("add", "-A"); git("commit", "-qm", "config"); git("branch", "-f", "main")
+    _write(str(fork), "tests/ours.txt", f"token {GH_PAT_P}\n")
     git("add", "-A"); git("commit", "-qm", "sync")
     _sync_env(monkeypatch, tmp_path, up)
     assert _sync(fork) == 1
-    out = capsys.readouterr().out
-    assert "EXCUSED-BY-UPSTREAM" not in out and "github-token" in out
 
 
 def test_upstream_excuse_reads_every_version_the_path_has_had(tmp_path, monkeypatch):

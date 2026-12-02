@@ -1069,16 +1069,19 @@ def upstream_excused_hits(det_hits, versions, upstream_git_dir, det_cfg=None):
         when the scanner reads upstream's version.
       * only paths upstream has had as a file. Never a fork-only path or a
         symlink (``versions`` holds neither).
-      * never a provider token, a JWT or key material (HIGH_CONFIDENCE_LABELS).
-        Those are reported even inside fixture skip paths, and here too: one in
-        a file the fork edits needs an exact allow_substrings entry, which a
-        person reviews.
+      * provider tokens, JWTs and key material (HIGH_CONFIDENCE_LABELS) follow
+        the same rule and no looser one. Upstream already publishes the value
+        at this path, so the fork's copy discloses nothing new, and a
+        credential-shaped value the fork adds is in no upstream version and
+        still fails. The caller reports these apart from the rest, with a
+        warning each, so a reviewer sees them on every sync. Nothing else
+        excuses these classes automatically: not skip_paths, not the config
+        self-allow, and nothing at all outside upstream-sync mode.
     Layer 2 never sees any of this."""
     todo = {}
     for rel, hits in det_hits.items():
-        eligible = [h for h in hits if h[0] not in HIGH_CONFIDENCE_LABELS]
-        if eligible and versions.get(rel):
-            todo[rel] = eligible
+        if hits and versions.get(rel):
+            todo[rel] = list(hits)
     if not todo:
         return {}
     owners = {}
@@ -1525,12 +1528,27 @@ def main(argv, root=".", client_factory=_make_client):
             print(f"ERROR: upstream-sync: {exc}. Failing closed: the hits above could "
                   f"not be compared with upstream.")
             return 2
+        n_plain = n_cred = 0
         for rel, hits in excused.items():
-            print(f"EXCUSED-BY-UPSTREAM {rel}:")
-            for label, text in hits:
-                print(f"  - {label}: {_mask(text)}")
-        print(f"upstream-sync: {sum(len(h) for h in excused.values())} layer-1 hit(s) excused "
-              f"by upstream, {sum(len(h) for h in det_hits.values())} remaining")
+            plain = [h for h in hits if h[0] not in HIGH_CONFIDENCE_LABELS]
+            cred = [h for h in hits if h[0] in HIGH_CONFIDENCE_LABELS]
+            n_plain, n_cred = n_plain + len(plain), n_cred + len(cred)
+            if plain:
+                print(f"EXCUSED-BY-UPSTREAM {rel}:")
+                for label, text in plain:
+                    print(f"  - {label}: {_mask(text)}")
+            if cred:
+                print(f"EXCUSED-BY-UPSTREAM (credential-shaped) {rel}:")
+                for label, text in cred:
+                    print(f"  - {label}: {_mask(text)}")
+                    print(f"::warning file={rel},title=Credential-shaped value excused by "
+                          f"upstream::{label} {_mask(text)} in {rel} is excused because upstream "
+                          f"publishes the same value at this path. Confirm it is upstream's "
+                          f"placeholder and not a live credential.")
+        print(f"upstream-sync: {n_plain} layer-1 hit(s) excused by upstream, "
+              f"{sum(len(h) for h in det_hits.values())} remaining")
+        print(f"upstream-sync: {n_cred} credential-shaped hit(s) excused by upstream"
+              f"{' (each carries a warning above)' if n_cred else ''}")
 
     # Loud on purpose: the config file passing says nothing about whether the
     # new entries are acceptable. That is a maintainer's call.

@@ -109,10 +109,8 @@ the file at the same path. Every limit below holds at once:
   whole files.
 - Only a path upstream has had as a regular file. A file only the fork has, and
   a symlink, get no excuse.
-- Never a provider token, a JWT or key material. These are the classes the gate
-  reports even inside `skip_paths`. One of them in a file the fork edits needs
-  an exact `allow_substrings` entry, which a person reviews.
 - Layer 1 only. Layer 2 reviews the file as usual.
+- `upstream-sync` mode only. No other mode excuses anything this way.
 
 Everything else in the file fails as usual: a secret or an address the fork adds
 to an upstream file is not in upstream's versions, so it is reported.
@@ -125,6 +123,22 @@ EXCUSED-BY-UPSTREAM docs/guide.md:
   - email: mainta…
 upstream-sync: 1 layer-1 hit(s) excused by upstream, 0 remaining
 ```
+
+Provider tokens, JWTs and key material follow the same rule. Upstream already
+publishes the value at that path, so the fork's copy discloses nothing new, and
+a credential-shaped value the fork adds is in no upstream version and still
+fails. These are reported apart from the rest so a reviewer sees them on every
+sync: each one prints under its own heading, carries a warning annotation on
+the run, and is counted on its own line.
+
+```
+EXCUSED-BY-UPSTREAM (credential-shaped) docs/setup.md:
+  - slack-token: xoxb-y…
+upstream-sync: 1 credential-shaped hit(s) excused by upstream (each carries a warning above)
+```
+
+`skip_paths` and the config self-allow never excuse these classes, in this mode
+or any other.
 
 A hit that remains is handled as in any pull request: see "When the gate flags
 your change".

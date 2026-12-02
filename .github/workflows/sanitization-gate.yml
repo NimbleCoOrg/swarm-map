@@ -101,9 +101,12 @@ name: sanitization-gate
 # A file the fork edits is scanned whole. A layer-1 hit in it is excused only
 # when upstream publishes the exact same value, as the same class of hit, in a
 # version of the file at the same path. Never at another path, never in a file
-# only the fork has, never for a symlink, never for a provider token, JWT or key
-# (those need a reviewed allow_substrings entry), and never in layer 2. Each
-# excused hit is listed in the log with its path and class, and counted.
+# only the fork has, never for a symlink, and never in layer 2. Each excused hit
+# is listed in the log with its path and class, and counted. Provider tokens,
+# JWTs and keys follow the same rule: upstream already publishes the value at
+# that path, so the fork's copy discloses nothing new, and one the fork adds
+# still fails. Those are listed apart, each with a warning annotation, and
+# counted on their own line.
 #
 # A branch name may choose this mode, and that is safe: the mode can only leave
 # out bytes that the upstream repository already serves in public. The PR author
