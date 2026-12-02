@@ -5,8 +5,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import HarnessesPage from './page'
+import { toast } from 'sonner'
 
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@/components/fleet/retired-rows', () => ({ RetiredRows: () => null }))
 
@@ -16,14 +17,22 @@ const FLEET = [
 ]
 
 let posts: string[]
+let bodies: unknown[]
+let bulkResult: unknown
 
 beforeEach(() => {
   posts = []
+  bodies = []
+  bulkResult = {}
+  vi.mocked(toast.warning).mockClear()
   HTMLDialogElement.prototype.showModal = vi.fn()
   HTMLDialogElement.prototype.close = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') posts.push(url)
-    const body = url === '/api/harnesses' ? FLEET : {}
+    if (init?.method === 'POST') {
+      posts.push(url)
+      bodies.push(init.body ? JSON.parse(init.body as string) : undefined)
+    }
+    const body = url === '/api/harnesses' ? FLEET : url === '/api/harnesses/restart-running' ? bulkResult : {}
     return { ok: true, status: 200, statusText: 'OK', json: async () => body }
   }))
 })
@@ -69,5 +78,21 @@ describe('fleet table actions', () => {
     expect(posts).toEqual([])
     fireEvent.click(button('Restart all'))
     await waitFor(() => expect(posts).toEqual(['/api/harnesses/restart-running']))
+  })
+
+  it('restarts only the skipped agents on "Restart anyway", not the ones already restarted', async () => {
+    bulkResult = { restarted: ['h_alpha'], skipped: ['h_beta'], errors: {} }
+    await alphaRow()
+    fireEvent.click(button(/Restart all running/))
+    fireEvent.click(button('Restart all'))
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledTimes(1))
+    const [message, opts] = vi.mocked(toast.warning).mock.calls[0] as [string, { duration: number; action: { label: string; onClick: () => void } }]
+    expect(message).toContain('beta')
+    expect(opts.action.label).toBe('Restart anyway')
+    expect(opts.duration).toBeGreaterThanOrEqual(20_000)
+
+    opts.action.onClick()
+    await waitFor(() => expect(posts).toEqual(['/api/harnesses/restart-running', '/api/harnesses/h_beta/restart']))
+    expect(bodies[1]).toEqual({ mode: 'quick', force: true })
   })
 })

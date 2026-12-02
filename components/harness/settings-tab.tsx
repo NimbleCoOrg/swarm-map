@@ -4,6 +4,7 @@
 import { useState, useEffect } from 'react'
 import { Shield, Loader2, Save, RotateCw } from 'lucide-react'
 import { toast } from 'sonner'
+import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 import type { Surface } from '@/lib/types'
 import { TuningCard } from './tuning-card'
 import { ChatUpdatesCard } from './chat-updates-card'
@@ -179,18 +180,21 @@ useEffect(() => {
     }
   }
 
-  async function handleRestart() {
+  async function handleRestart(force = false) {
     setRestarting(true)
     try {
       const res = await fetch(`/api/harnesses/${harnessId}/restart`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'rebuild' }),
+        body: JSON.stringify(force ? { mode: 'rebuild', force: true } : { mode: 'rebuild' }),
       })
       const data = await res.json()
+      const busy = busyRefusal(res.status, data)
       if (res.ok) {
         toast.success('Harness restarted')
         setSaved(false)
+      } else if (busy) {
+        toast.error(busy, restartAnyway(() => handleRestart(true)))
       } else {
         toast.error(data.error || 'Restart failed')
       }
@@ -576,7 +580,7 @@ if (loading) {
           )}
           {saved && !dirty && (
             <button
-              onClick={handleRestart}
+              onClick={() => handleRestart()}
               disabled={restarting}
               className="flex items-center gap-2 px-4 py-2 text-sm rounded-md border border-[var(--border)] text-[var(--foreground)] hover:bg-[var(--surface)] disabled:opacity-50"
             >

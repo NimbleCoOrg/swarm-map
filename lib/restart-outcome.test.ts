@@ -5,7 +5,7 @@
  * as "restarting".
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { failedRestarts, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
+import { BUSY_TOAST_DURATION_MS, busyRefusal, failedRestarts, restartAnyway, requestRestart, restartEach, restartFailureMessage } from './restart-outcome'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -71,6 +71,11 @@ describe('requestRestart', () => {
     expect(await requestRestart('h_a', 'recreate')).toEqual({ ok: true, alreadyRestarting: true })
   })
 
+  it('reports a refusal for a busy agent as a failure, not as a restart under way', async () => {
+    respond(409, { error: 'This agent is mid-task', busy: true })
+    expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'This agent is mid-task' })
+  })
+
   it('reports the server error when the restart fails', async () => {
     respond(500, { error: 'no compose file' })
     expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'no compose file' })
@@ -79,5 +84,33 @@ describe('requestRestart', () => {
   it('reports a network failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline') }))
     expect(await requestRestart('h_a', 'quick')).toEqual({ ok: false, error: 'offline' })
+  })
+})
+
+describe('busyRefusal', () => {
+  it('returns the message of a 409 that says the agent is busy', () => {
+    expect(busyRefusal(409, { error: 'This agent is mid-task', busy: true })).toBe('This agent is mid-task')
+  })
+
+  it('prefers the wording written for the dashboard', () => {
+    expect(busyRefusal(409, { error: 'mid-task, resend with "force": true', message: 'mid-task', busy: true })).toBe('mid-task')
+  })
+
+  it('returns null for any other response', () => {
+    expect(busyRefusal(409, { error: 'Restart already in progress' })).toBeNull()
+    expect(busyRefusal(500, { error: 'boom', busy: true })).toBeNull()
+    expect(busyRefusal(409, null)).toBeNull()
+  })
+})
+
+describe('restartAnyway', () => {
+  it('keeps the toast up long enough to act on, with the one force control', () => {
+    const onClick = vi.fn()
+    const opts = restartAnyway(onClick)
+    expect(BUSY_TOAST_DURATION_MS).toBeGreaterThanOrEqual(20_000)
+    expect(opts.duration).toBe(BUSY_TOAST_DURATION_MS)
+    expect(opts.action.label).toBe('Restart anyway')
+    opts.action.onClick()
+    expect(onClick).toHaveBeenCalledTimes(1)
   })
 })

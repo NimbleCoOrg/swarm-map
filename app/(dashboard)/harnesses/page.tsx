@@ -16,6 +16,7 @@ import type { Harness } from '@/lib/types'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { toast } from 'sonner'
+import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 
 type FleetDrift = {
   checkedAt: number
@@ -99,17 +100,50 @@ export default function HarnessesPage() {
     try {
       const res = await fetch('/api/harnesses/restart-running', { method: 'POST' })
       if (!res.ok) throw new Error('Failed')
-      toast.success(`Restarting ${running.length} harnesses`)
+      const data = await res.json().catch(() => null) as { restarted?: string[]; skipped?: string[] } | null
+      const skipped = data?.skipped ?? []
+      if (skipped.length > 0) {
+        const names = skipped.map((id) => harnesses?.find((h) => h.id === id)?.name ?? id).join(', ')
+        toast.warning(
+          `Restarting ${data?.restarted?.length ?? 0} harnesses. Skipped ${skipped.length} that are mid-task: ${names}`,
+          restartAnyway(() => restartSkipped(skipped)),
+        )
+      } else {
+        toast.success(`Restarting ${data?.restarted?.length ?? running.length} harnesses`)
+      }
       refetch()
     } catch {
       toast.error('Restart failed')
     }
   }
 
-  async function restartOne(id: string) {
+  // Only the agents the bulk restart left alone: the rest have just restarted.
+  async function restartSkipped(ids: string[]) {
+    const results = await Promise.all(ids.map((id) =>
+      fetch(`/api/harnesses/${id}/restart`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'quick', force: true }),
+      }).then((res) => res.ok).catch(() => false)))
+    const failed = results.filter((ok) => !ok).length
+    if (failed > 0) toast.error(`${failed} of ${ids.length} restarts failed`)
+    else toast.success(`Restarting ${ids.length} harnesses`)
+    refetch()
+  }
+
+  async function restartOne(id: string, force = false) {
     try {
-      const res = await fetch(`/api/harnesses/${id}/restart`, { method: 'POST' })
-      if (!res.ok) throw new Error('Failed')
+      const res = await fetch(`/api/harnesses/${id}/restart`, force
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }
+        : { method: 'POST' })
+      if (!res.ok) {
+        const busy = busyRefusal(res.status, await res.json().catch(() => null))
+        if (busy) {
+          toast.error(busy, restartAnyway(() => restartOne(id, true)))
+          return
+        }
+        throw new Error('Failed')
+      }
       toast.success('Harness restarted')
       refetch()
     } catch {

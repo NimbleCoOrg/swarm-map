@@ -54,9 +54,30 @@ export function restartFailureMessage(
 }
 
 /**
+ * Client side: what to show when a restart was refused (409) because the
+ * agent is mid-task, else null. Prefers `message`, the wording without the
+ * API's force hint. The caller shows it with restartAnyway().
+ */
+export function busyRefusal(status: number, body: unknown): string | null {
+  const b = body as { busy?: unknown; error?: unknown; message?: unknown } | null
+  if (status !== 409 || b?.busy !== true) return null
+  if (typeof b.message === 'string') return b.message
+  return typeof b.error === 'string' ? b.error : 'This agent is mid-task.'
+}
+
+/** How long a toast that offers "Restart anyway" stays up. It is the only force control on the page. */
+export const BUSY_TOAST_DURATION_MS = 20 * 1000
+
+/** Client side: the toast options that offer a forced restart. */
+export function restartAnyway(onClick: () => void): { duration: number; action: { label: string; onClick: () => void } } {
+  return { duration: BUSY_TOAST_DURATION_MS, action: { label: 'Restart anyway', onClick } }
+}
+
+/**
  * Client side: ask for a restart and report whether it started. A 409 means a
  * restart of this agent was already under way: `alreadyRestarting` is set, and
- * the caller decides whether that restart can have picked up its change.
+ * the caller decides whether that restart can have picked up its change. A 409
+ * for an agent that is mid-task is a restart that did not start.
  */
 export async function requestRestart(
   harnessId: string,
@@ -69,8 +90,10 @@ export async function requestRestart(
       body: JSON.stringify({ mode }),
     })
     if (res.ok) return { ok: true, alreadyRestarting: false }
-    if (res.status === 409) return { ok: true, alreadyRestarting: true }
     const body = await res.json().catch(() => null)
+    const busy = busyRefusal(res.status, body)
+    if (busy) return { ok: false, error: busy }
+    if (res.status === 409) return { ok: true, alreadyRestarting: true }
     return { ok: false, error: (body as { error?: string } | null)?.error ?? `Restart failed (${res.status})` }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error' }
