@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { DailyLimitsCard, LEDGER_ERROR_TEXT, fieldEdit, usageLine } from './daily-limits-card'
+import { DailyLimitsCard, LEDGER_ERROR_FIX, LEDGER_ERROR_TEXT, PENDING_TEXT, fieldEdit, usageLine } from './daily-limits-card'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
@@ -47,6 +47,8 @@ describe('fieldEdit', () => {
 
 let calls: Array<{ url: string; init?: RequestInit }>
 let getBody: Record<string, unknown>
+// What the server reports as pending once a save has gone through.
+let pendingAfterSave: string[]
 let restartReply: { status: number; body: unknown }
 
 beforeEach(() => {
@@ -58,12 +60,20 @@ beforeEach(() => {
     defaults: { spendUsd: 10, turns: 300 },
     ledger: { state: 'ok', usage: { spendUsd: 1.5, turns: 4 } },
     multiplex: false,
+    restartPending: [],
   }
+  pendingAfterSave = []
   restartReply = { status: 200, body: { ok: true } }
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, init })
-    if (url.endsWith('/restart')) return { ok: restartReply.status === 200, status: restartReply.status, json: async () => restartReply.body }
-    if (init?.method === 'PUT') return { ok: true, status: 200, json: async () => ({ success: true, unchanged: false }) }
+    if (url.endsWith('/restart')) {
+      if (restartReply.status === 200) getBody = { ...getBody, restartPending: [] }
+      return { ok: restartReply.status === 200, status: restartReply.status, json: async () => restartReply.body }
+    }
+    if (init?.method === 'PUT') {
+      getBody = { ...getBody, restartPending: pendingAfterSave }
+      return { ok: true, status: 200, json: async () => ({ success: true, unchanged: false }) }
+    }
     return { ok: true, status: 200, json: async () => getBody }
   }))
 })
@@ -86,17 +96,22 @@ describe('DailyLimitsCard', () => {
     expect(container.innerHTML).toBe('')
   })
 
-  it('shows usage against the limits, and no restart prompt before a save', async () => {
+  it('shows usage against the limits, and no restart prompt when nothing is pending', async () => {
     render(<DailyLimitsCard harnessId="h_x" />)
     expect(await screen.findByText('$1.50 of $40 used today, 4 of 300 turns.')).toBeTruthy()
     expect(screen.queryByText('Restart to apply')).toBeNull()
   })
 
-  it('shows an unreadable ledger in red as blocking', async () => {
+  it('shows an unreadable ledger in red, points at the file, and offers no restart as the fix', async () => {
     getBody.ledger = { state: 'error' }
     render(<DailyLimitsCard harnessId="h_x" />)
-    const line = await screen.findByText(LEDGER_ERROR_TEXT)
+    const line = await screen.findByText(new RegExp(LEDGER_ERROR_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     expect(line.className).toContain('text-destructive')
+    expect(line.textContent).toContain(LEDGER_ERROR_FIX)
+    fireEvent.change(screen.getByDisplayValue('40'), { target: { value: '60' } })
+    fireEvent.click(screen.getByText('Save'))
+    expect(await screen.findByText(/still answers nothing until its usage ledger is repaired or removed/)).toBeTruthy()
+    expect(screen.queryByText('Restart to apply')).toBeNull()
   })
 
   it('says an unreadable saved value is unreadable', async () => {
@@ -111,32 +126,39 @@ describe('DailyLimitsCard', () => {
     expect(screen.queryByText('Restart to apply')).toBeNull()
   })
 
-  it('after a clear, says the old value stays until a restart, and offers a recreate', async () => {
-    expect(await saveSpend('')).toEqual({ values: { spendUsd: null }, expected: { spendUsd: 40, turns: null } })
-    expect(await screen.findByText(/A cleared limit keeps its old value in the running agent/)).toBeTruthy()
+  it('shows a pending restart recorded by the server, on a fresh load', async () => {
+    // The operator raised the cap of a paused agent and left without restarting.
+    getBody.saved = { spendUsd: 40, turns: null }
+    getBody.ledger = { state: 'ok', usage: { spendUsd: 12, turns: 4 } }
+    getBody.restartPending = ['paused']
+    render(<DailyLimitsCard harnessId="h_x" />)
+    expect(await screen.findByText(new RegExp(PENDING_TEXT.paused))).toBeTruthy()
     expect(screen.getByText('Restart to apply')).toBeTruthy()
   })
 
-  it('on a multiplexing gateway, says the limits apply at start', async () => {
-    getBody.multiplex = true
-    await saveSpend('25')
-    expect(await screen.findByText(/reads its limits only when it starts/)).toBeTruthy()
+  it.each(['cleared', 'multiplex', 'paused'] as const)('after a save the server marks %s, shows why and offers a restart', async (reason) => {
+    pendingAfterSave = [reason]
+    await saveSpend(reason === 'cleared' ? '' : '25')
+    expect(await screen.findByText(new RegExp(PENDING_TEXT[reason]))).toBeTruthy()
     expect(screen.getByText('Restart to apply')).toBeTruthy()
+    expect(screen.queryByText('Saved. The agent picks up the new limits during its next turn.')).toBeNull()
   })
 
-  it('on an agent paused at its limit, offers a restart', async () => {
-    getBody.ledger = { state: 'ok', usage: { spendUsd: 40.5, turns: 4 } }
-    await saveSpend('60')
-    expect(await screen.findByText(/The agent is paused/)).toBeTruthy()
-  })
-
-  it('restarts with a recreate, and offers Restart anyway when the agent is mid-task', async () => {
-    restartReply = { status: 409, body: { busy: true, message: 'It is mid-task.' } }
-    await saveSpend('')
+  it('restarts with a recreate, then reloads and drops the prompt', async () => {
+    getBody.restartPending = ['cleared']
+    render(<DailyLimitsCard harnessId="h_x" />)
     fireEvent.click(await screen.findByText('Restart to apply'))
-    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    await waitFor(() => expect(screen.queryByText('Restart to apply')).toBeNull())
     const restart = calls.find((c) => c.url.endsWith('/restart'))
     expect(JSON.parse(String(restart?.init?.body))).toEqual({ mode: 'recreate' })
+  })
+
+  it('offers Restart anyway when the agent is mid-task', async () => {
+    restartReply = { status: 409, body: { busy: true, message: 'It is mid-task.' } }
+    getBody.restartPending = ['cleared']
+    render(<DailyLimitsCard harnessId="h_x" />)
+    fireEvent.click(await screen.findByText('Restart to apply'))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
     const [msg, opts] = vi.mocked(toast.error).mock.calls[0] as unknown as [string, { action: { label: string } }]
     expect(msg).toBe('It is mid-task.')
     expect(opts.action.label).toBe('Restart anyway')

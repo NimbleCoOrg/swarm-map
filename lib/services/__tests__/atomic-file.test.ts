@@ -49,4 +49,26 @@ describe('writeFileAtomic', () => {
     expect(fs.readFileSync(real, 'utf-8')).toBe('A=1\n')
     expect(fs.lstatSync(target()).isSymbolicLink()).toBe(true)
   })
+
+  it('keeps going, with a warning, when it cannot hand the file back to its owner as a non-root user', () => {
+    if (process.getuid?.() === 0) return
+    fs.writeFileSync(target(), 'A=1\n')
+    const realStat = fs.statSync
+    vi.spyOn(fs, 'statSync').mockImplementation(((p: fs.PathLike, o?: fs.StatSyncOptions) => {
+      const st = realStat(p, o) as fs.Stats
+      return String(p).endsWith('.tmp') ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: st.uid + 1 }) : st
+    }) as typeof fs.statSync)
+    vi.spyOn(fs, 'chownSync').mockImplementation(() => { throw Object.assign(new Error('not permitted'), { code: 'EPERM' }) })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    writeFileAtomic(target(), 'A=2\n')
+    expect(fs.readFileSync(target(), 'utf-8')).toBe('A=2\n')
+    expect(warn).toHaveBeenCalled()
+  })
+
+  it('syncs the directory after the rename', () => {
+    fs.writeFileSync(target(), 'A=1\n')
+    const sync = vi.spyOn(fs, 'fsyncSync')
+    writeFileAtomic(target(), 'A=2\n')
+    expect(sync).toHaveBeenCalledTimes(2)
+  })
 })

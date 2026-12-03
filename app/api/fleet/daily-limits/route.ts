@@ -6,7 +6,8 @@ import { effectiveLimit, readDailyLimitsFor } from '@/lib/services/daily-limits'
 // ceiling as saved (the default when unset, null when the saved line is
 // unreadable), today's usage from its throttle ledger, and whether it is
 // paused today: `capHit` when it reached a limit, `ledgerError` when the
-// throttle cannot read its ledger and so refuses every message.
+// throttle cannot read its ledger and so refuses every message. Plus
+// `restartPending`: why a saved change still waits on a restart.
 //
 // One fleet listing per request: each agent's files are read from the
 // harness already in hand, never looked up again. Never asks a container.
@@ -24,7 +25,7 @@ export async function GET() {
       const capHit = !!usage && (
         (capUsd !== null && usage.spendUsd >= capUsd) || (turnCeiling !== null && usage.turns >= turnCeiling)
       )
-      return [{ id: h.id, capUsd, turnCeiling, usage, capHit, ledgerError: r.ledger.state === 'error' }]
+      return [{ id: h.id, capUsd, turnCeiling, usage, capHit, ledgerError: r.ledger.state === 'error', restartPending: r.restartPending }]
     })
   return NextResponse.json({ agents })
 }

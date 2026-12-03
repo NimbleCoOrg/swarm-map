@@ -8,7 +8,7 @@
 //   - the effective-gate resolver, which mirrors the adapter's precedence
 //     (platforms.discord.extra > .env > top-level yaml `discord:` > default),
 //   - the fleet heal + the read-only posture report.
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -230,6 +230,19 @@ describe('fleet heal + posture report', () => {
     fs.chmodSync(path.join(t.dataDir, '.env'), 0o600)
     healDiscordThreadGates([t], [])
     expect(fs.statSync(path.join(t.dataDir, '.env')).mode & 0o777).toBe(0o600)
+  })
+
+  it('heal writes atomically: a symlinked .env is refused, not followed', () => {
+    const t = mk('osprey', 'X=1\n')
+    const real = path.join(root, 'elsewhere.env')
+    fs.writeFileSync(real, DISCORD_ENV)
+    fs.rmSync(path.join(t.dataDir, '.env'))
+    fs.symlinkSync(real, path.join(t.dataDir, '.env'))
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const res = healDiscordThreadGates([t], [])
+    expect(res.failed).toEqual(['osprey'])
+    expect(fs.readFileSync(real, 'utf-8')).toBe(DISCORD_ENV)
+    err.mockRestore()
   })
 
   it('posture flags an open thread gate unless the agent is opted out, and never writes', () => {

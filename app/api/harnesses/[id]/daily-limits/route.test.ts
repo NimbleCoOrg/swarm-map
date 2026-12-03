@@ -25,6 +25,7 @@ vi.mock('@/lib/services/harness', async () => {
 import { GET, PUT } from './route'
 import { services } from '@/lib/services'
 import { SPEND_VAR, TURNS_VAR } from '@/lib/services/daily-limits'
+import { DATA_DIR } from '@/lib/services/data-dir'
 
 const params = (id: string) => ({ params: Promise.resolve({ id }) })
 const put = (body: unknown) =>
@@ -36,6 +37,7 @@ const lookups = () => vi.mocked(services.harness.get).mock.calls.length + vi.moc
 
 beforeEach(() => {
   vi.clearAllMocks()
+  fs.rmSync(path.join(DATA_DIR, 'daily-limits-restart.json'), { force: true })
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-daily-limits-route-'))
   fs.writeFileSync(envPath(), ENV)
 })
@@ -52,6 +54,7 @@ describe('GET /api/harnesses/:id/daily-limits', () => {
       defaults: { spendUsd: 10, turns: 300 },
       ledger: { state: 'missing' },
       multiplex: false,
+      restartPending: [],
     })
     expect(JSON.stringify(body)).not.toContain('placeholder-secret')
   })
@@ -93,10 +96,23 @@ describe('PUT /api/harnesses/:id/daily-limits', () => {
     expect(lookups()).toBe(1)
   })
 
-  it('clears a value with null', async () => {
+  it('clears a value with null, and a later GET still reports the restart it needs', async () => {
     const res = await PUT(put({ values: { spendUsd: null } }), params('h_test'))
     expect(res.status).toBe(200)
     expect(fs.readFileSync(envPath(), 'utf-8')).toBe('SECRET_KEY=placeholder-secret\n')
+    const body = await (await GET(new Request('http://x'), params('h_test'))).json()
+    expect(body.restartPending).toEqual(['cleared'])
+  })
+
+  it('answers a clear 500 when the .env cannot be written', async () => {
+    fs.rmSync(envPath())
+    fs.symlinkSync(path.join(tmpDir, 'elsewhere'), envPath())
+    fs.writeFileSync(path.join(tmpDir, 'elsewhere'), ENV)
+    const res = await PUT(put({ values: { spendUsd: 30 } }), params('h_test'))
+    expect(res.status).toBe(500)
+    const body = await res.json()
+    expect(body.error).toMatch(/Could not write the agent's \.env/)
+    expect(JSON.stringify(body)).not.toContain('placeholder-secret')
   })
 
   it('400s on an out-of-range value and writes nothing', async () => {

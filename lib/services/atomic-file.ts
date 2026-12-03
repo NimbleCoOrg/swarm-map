@@ -8,7 +8,8 @@ import crypto from 'crypto'
  * file itself, so a plain writeFileSync (truncate, then write) can lose it.
  *
  * The content goes to a temp file in the same directory, is synced to disk,
- * takes the original's mode and owner, and is renamed over the target. A
+ * takes the original's mode and owner (when this process may set it), and
+ * is renamed over the target, then the directory is synced. A
  * symlink at the target is refused rather than followed or replaced. A new
  * file gets `opts.mode` (default 0600).
  */
@@ -33,7 +34,17 @@ export function writeFileAtomic(target: string, content: string, opts: { mode?: 
     fd = undefined
     if (existing) {
       const made = fs.statSync(tmp)
-      if (made.uid !== existing.uid || made.gid !== existing.gid) fs.chownSync(tmp, existing.uid, existing.gid)
+      if (made.uid !== existing.uid || made.gid !== existing.gid) {
+        try {
+          fs.chownSync(tmp, existing.uid, existing.gid)
+        } catch (err) {
+          // Only root can give a file away. A non-root process goes ahead:
+          // the new copy keeps the original's mode and is owned by this
+          // process, which is logged.
+          if ((err as NodeJS.ErrnoException).code !== 'EPERM' || process.getuid?.() === 0) throw err
+          console.warn(`[atomic-file] could not keep the owner of ${path.basename(target)}; the new file is owned by this process`)
+        }
+      }
     }
     fs.chmodSync(tmp, mode)
     fs.renameSync(tmp, target)
@@ -44,4 +55,9 @@ export function writeFileAtomic(target: string, content: string, opts: { mode?: 
     try { fs.unlinkSync(tmp) } catch {}
     throw err
   }
+  // Make the rename itself durable where the platform allows a directory sync.
+  try {
+    const dirFd = fs.openSync(path.dirname(target), 'r')
+    try { fs.fsyncSync(dirFd) } finally { fs.closeSync(dirFd) }
+  } catch {}
 }

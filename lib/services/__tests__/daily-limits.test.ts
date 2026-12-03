@@ -45,6 +45,9 @@ import {
   applyDailyLimitsToHarness,
 } from '../daily-limits'
 import { services } from '@/lib/services'
+import { Storage } from '../storage'
+import { DATA_DIR } from '../data-dir'
+import { readRestartPending, markRestartPending } from '../restart-pending'
 
 const HARNESS = { id: 'h_test', name: 'test', serviceName: 'hermes-test' }
 
@@ -230,6 +233,11 @@ describe('readMultiplex', () => {
     expect(readMultiplex('', 'gateway:\n  multiplex_profiles: false\n')).toBe(false)
   })
 
+  it('reads YAML 1 as on, and honours an export line', () => {
+    expect(readMultiplex('', 'multiplex_profiles: 1\n')).toBe(true)
+    expect(readMultiplex('export GATEWAY_MULTIPLEX_PROFILES=1\n', null)).toBe(true)
+  })
+
   it('lets a recognised env token win over config.yaml', () => {
     expect(readMultiplex('GATEWAY_MULTIPLEX_PROFILES=on\n', null)).toBe(true)
     expect(readMultiplex('GATEWAY_MULTIPLEX_PROFILES=0\n', 'multiplex_profiles: true\n')).toBe(false)
@@ -240,6 +248,7 @@ describe('readMultiplex', () => {
 describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    fs.rmSync(path.join(DATA_DIR, 'daily-limits-restart.json'), { force: true })
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-daily-limits-'))
   })
   afterEach(() => {
@@ -264,6 +273,7 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
       defaults: DAILY_LIMIT_DEFAULTS,
       ledger: { state: 'ok', usage: { spendUsd: 1.5, turns: 3 } },
       multiplex: false,
+      restartPending: [],
     })
     expect(services.harness.get).not.toHaveBeenCalled()
     expect(services.harness.list).not.toHaveBeenCalled()
@@ -318,7 +328,7 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
   it('leaves the .env intact when the write fails', () => {
     fs.writeFileSync(envPath(), ENV)
     vi.spyOn(fs, 'writeSync').mockImplementation(() => { throw new Error('no space') })
-    expect(() => applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toThrow()
+    expect(applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toMatchObject({ ok: false, status: 500 })
     expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
   })
 
@@ -326,7 +336,7 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
     const real = path.join(tmpDir, 'elsewhere.env')
     fs.writeFileSync(real, ENV)
     fs.symlinkSync(real, envPath())
-    expect(() => applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toThrow(/symlink/)
+    expect(applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toMatchObject({ ok: false, status: 500, error: expect.stringMatching(/symlink/) })
     expect(fs.readFileSync(real, 'utf-8')).toBe(ENV)
   })
 
@@ -356,6 +366,66 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
   it('refuses an invalid value before reading anything', () => {
     fs.writeFileSync(envPath(), ENV)
     expect(applyDailyLimitsToHarness(HARNESS, { spendUsd: 5000 }, { who: 'api' })).toMatchObject({ ok: false, status: 400 })
+    expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
+  })
+
+  describe('restart pending', () => {
+    const pending = () => readRestartPending(new Storage(DATA_DIR), HARNESS.id)
+
+    it('marks nothing when a set value applies on the next turn', () => {
+      fs.writeFileSync(envPath(), ENV)
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual([])
+    })
+
+    it('marks an agent paused at its limit when the save lands', () => {
+      fs.writeFileSync(envPath(), ENV) // cap 25
+      writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 26 }))
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual(['paused'])
+      // It outlives the save: a later read reports it.
+      expect(readDailyLimitsFor(HARNESS)).toMatchObject({ restartPending: ['paused'] })
+    })
+
+    it('marks a cleared value', () => {
+      fs.writeFileSync(envPath(), ENV)
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: null }, { who: 'api' })
+      expect(pending()).toEqual(['cleared'])
+    })
+
+    it('marks a multiplexing agent', () => {
+      fs.writeFileSync(envPath(), ENV + 'GATEWAY_MULTIPLEX_PROFILES=true\n')
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual(['multiplex'])
+    })
+
+    it('marks nothing for a ledger error, which a restart does not fix', () => {
+      fs.writeFileSync(envPath(), ENV)
+      writeLedger('{not json')
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual([])
+    })
+
+    it('marks nothing for a no-op save', () => {
+      fs.writeFileSync(envPath(), ENV)
+      writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 26 }))
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 25 }, { who: 'api' })
+      expect(pending()).toEqual([])
+    })
+
+    it('reads a marker set elsewhere', () => {
+      fs.writeFileSync(envPath(), ENV)
+      markRestartPending(new Storage(DATA_DIR), HARNESS.id, ['cleared'])
+      expect(readDailyLimitsFor(HARNESS)).toMatchObject({ restartPending: ['cleared'] })
+    })
+  })
+
+  it('returns a clear 500 when the .env cannot be written, with no file contents', () => {
+    fs.writeFileSync(envPath(), ENV)
+    vi.spyOn(fs, 'writeSync').mockImplementation(() => { throw Object.assign(new Error('no space left'), { code: 'ENOSPC' }) })
+    const r = applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+    expect(r).toMatchObject({ ok: false, status: 500 })
+    expect(JSON.stringify(r)).not.toContain('placeholder-secret')
     expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
   })
 })

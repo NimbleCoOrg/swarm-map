@@ -32,6 +32,9 @@ vi.mock('@/lib/services/harness', async () => {
 import { GET } from './route'
 import { services } from '@/lib/services'
 import { SPEND_VAR, TURNS_VAR } from '@/lib/services/daily-limits'
+import { DATA_DIR } from '@/lib/services/data-dir'
+import { Storage } from '@/lib/services/storage'
+import { markRestartPending } from '@/lib/services/restart-pending'
 
 const today = () => new Date().toISOString().slice(0, 10)
 function agentDir(service: string, env: string, ledger?: string) {
@@ -43,6 +46,7 @@ function agentDir(service: string, env: string, ledger?: string) {
 
 beforeEach(() => {
   discovery.runs = 0
+  fs.rmSync(path.join(DATA_DIR, 'daily-limits-restart.json'), { force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-fleet-limits-'))
 })
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -62,9 +66,9 @@ describe('GET /api/fleet/daily-limits', () => {
     agentDir('hermes-c', 'X=1\n')
     const body = await (await GET()).json()
     expect(body.agents).toEqual([
-      { id: 'h_a', capUsd: 5, turnCeiling: 300, usage: { spendUsd: 5.01, turns: 3 }, capHit: true, ledgerError: false },
-      { id: 'h_b', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 0, turns: 0 }, capHit: false, ledgerError: false },
-      { id: 'h_c', capUsd: 10, turnCeiling: 300, usage: null, capHit: false, ledgerError: false },
+      { id: 'h_a', capUsd: 5, turnCeiling: 300, usage: { spendUsd: 5.01, turns: 3 }, capHit: true, ledgerError: false, restartPending: [] },
+      { id: 'h_b', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 0, turns: 0 }, capHit: false, ledgerError: false, restartPending: [] },
+      { id: 'h_c', capUsd: 10, turnCeiling: 300, usage: null, capHit: false, ledgerError: false, restartPending: [] },
     ])
     expect(services.docker.execInContainer).not.toHaveBeenCalled()
   })
@@ -85,5 +89,12 @@ describe('GET /api/fleet/daily-limits', () => {
     agentDir('hermes-a', `${SPEND_VAR}=inf\n`)
     const body = await (await GET()).json()
     expect(body.agents[0]).toMatchObject({ id: 'h_a', capUsd: null })
+  })
+
+  it('reports an agent whose saved change still waits on a restart', async () => {
+    agentDir('hermes-a', `${SPEND_VAR}=40\n`, JSON.stringify({ day: today(), turns: 3, spend_usd: 12 }))
+    markRestartPending(new Storage(DATA_DIR), 'h_a', ['paused'])
+    const body = await (await GET()).json()
+    expect(body.agents[0]).toMatchObject({ id: 'h_a', capHit: false, restartPending: ['paused'] })
   })
 })

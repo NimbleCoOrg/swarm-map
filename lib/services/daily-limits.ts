@@ -6,6 +6,10 @@ import { readEnvValue } from '@/lib/services/discord-thread-gate'
 import { writeFileAtomic } from '@/lib/services/atomic-file'
 import { isAnyEnvLineFor, setEnvLine, unsetEnvLine } from '@/lib/surfaces/dm-allowlist'
 import type { Harness } from '@/lib/types'
+import { Storage } from '@/lib/services/storage'
+import { DATA_DIR } from '@/lib/services/data-dir'
+import { parseDotenv } from '@/lib/services/shared-vpn'
+import { markRestartPending, readRestartPending, type RestartPendingReason } from '@/lib/services/restart-pending'
 
 /**
  * Daily limits: the per-agent spend cap and turn ceiling that the Hermes
@@ -61,7 +65,7 @@ export type LedgerRead =
   | { state: 'error' }
   | { state: 'unknown' }
 
-type Fail = { ok: false; status: 400 | 404 | 409; error: string }
+type Fail = { ok: false; status: 400 | 404 | 409 | 500; error: string }
 
 const KEYS = [['spendUsd', SPEND_VAR], ['turns', TURNS_VAR]] as const
 
@@ -204,7 +208,7 @@ const FALSY = new Set(['0', 'false', 'no', 'off'])
  * not seen here.
  */
 export function readMultiplex(env: string, configYaml: string | null): boolean {
-  const fromEnv = (readEnvValue(env, MULTIPLEX_VAR) ?? '').trim().toLowerCase()
+  const fromEnv = (parseDotenv(env)[MULTIPLEX_VAR] ?? '').trim().toLowerCase()
   if (TRUTHY.has(fromEnv)) return true
   if (FALSY.has(fromEnv)) return false
   if (!configYaml) return false
@@ -212,7 +216,7 @@ export function readMultiplex(env: string, configYaml: string | null): boolean {
   const raw = top !== undefined
     ? top.replace(/^multiplex_profiles\s*:/, '').replace(/\s+#.*$/, '').trim().replace(/^["']|["']$/g, '')
     : readScalar(configYaml, 'gateway', 'multiplex_profiles')
-  return ['true', 'yes', 'on'].includes((raw ?? '').toLowerCase())
+  return ['true', 'yes', 'on', '1'].includes((raw ?? '').toLowerCase())
 }
 
 export type DailyLimitsRead = {
@@ -221,9 +225,26 @@ export type DailyLimitsRead = {
   defaults: typeof DAILY_LIMIT_DEFAULTS
   ledger: LedgerRead
   multiplex: boolean
+  /** Why a saved change still waits on a restart (Swarm Map's own record). */
+  restartPending: RestartPendingReason[]
 }
 
-type HarnessRef = Pick<Harness, 'name' | 'serviceName'>
+type HarnessRef = Pick<Harness, 'id' | 'name' | 'serviceName'>
+
+// Swarm Map's own state dir, where the restart-pending marker lives.
+const stateStorage = () => new Storage(DATA_DIR)
+
+function readConfigYaml(dataDir: string): string | null {
+  try { return fs.readFileSync(path.join(dataDir, 'config.yaml'), 'utf-8') } catch { return null }
+}
+
+/** True when today's usage has reached either limit. */
+function atLimit(ledger: LedgerRead, limits: DailyLimits): boolean {
+  if (ledger.state !== 'ok') return false
+  const spend = effectiveLimit(limits.spendUsd, DAILY_LIMIT_DEFAULTS.spendUsd)
+  const turns = effectiveLimit(limits.turns, DAILY_LIMIT_DEFAULTS.turns)
+  return (spend !== null && ledger.usage.spendUsd >= spend) || (turns !== null && ledger.usage.turns >= turns)
+}
 
 /** The daily limits of a harness already in hand. Reads files only. */
 export function readDailyLimitsFor(harness: HarnessRef): DailyLimitsRead | Fail {
@@ -234,25 +255,25 @@ export function readDailyLimitsFor(harness: HarnessRef): DailyLimitsRead | Fail 
   } catch {
     return { ok: false, status: 404, error: 'Agent .env not found' }
   }
-  let configYaml: string | null = null
-  try { configYaml = fs.readFileSync(path.join(dataDir, 'config.yaml'), 'utf-8') } catch {}
   return {
     ok: true,
     saved: readDailyLimits(env),
     defaults: DAILY_LIMIT_DEFAULTS,
     ledger: readLedger(dataDir),
-    multiplex: readMultiplex(env, configYaml),
+    multiplex: readMultiplex(env, readConfigYaml(dataDir)),
+    restartPending: readRestartPending(stateStorage(), harness.id),
   }
 }
 
 export function applyDailyLimitsToHarness(
-  harness: HarnessRef & Pick<Harness, 'id'>,
+  harness: HarnessRef,
   edits: DailyLimitEdits,
   opts: { who: string; expected?: Partial<DailyLimits> },
 ): ({ ok: true; unchanged: boolean; saved: DailyLimits }) | Fail {
   const bad = validateDailyLimits(edits)
   if (bad) return bad
-  const envPath = path.join(tuningDataDir(harness), '.env')
+  const dataDir = tuningDataDir(harness)
+  const envPath = path.join(dataDir, '.env')
 
   let content: string
   try {
@@ -274,8 +295,21 @@ export function applyDailyLimitsToHarness(
   const next = spliceDailyLimits(content, edits)
   if (next === content) return { ok: true, unchanged: true, saved: before }
 
-  writeFileAtomic(envPath, next)
+  // Read before the write: whether the agent is paused at the limits it runs
+  // with now, and so will not reload its .env until it restarts.
+  const paused = atLimit(readLedger(dataDir), before)
+  try {
+    writeFileAtomic(envPath, next)
+  } catch (err) {
+    const reason = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : 'unknown error')
+    return { ok: false, status: 500, error: `Could not write the agent's .env (${reason}). Nothing was changed.` }
+  }
   const after = readDailyLimits(next)
+  const reasons: RestartPendingReason[] = []
+  if (paused) reasons.push('paused')
+  if (KEYS.some(([k]) => before[k] !== null && after[k] === null)) reasons.push('cleared')
+  if (readMultiplex(next, readConfigYaml(dataDir))) reasons.push('multiplex')
+  markRestartPending(stateStorage(), harness.id, reasons)
   const changes = Object.fromEntries(
     KEYS.filter(([k]) => before[k] !== after[k]).map(([k, varName]) => [varName, { from: before[k], to: after[k] }]),
   )

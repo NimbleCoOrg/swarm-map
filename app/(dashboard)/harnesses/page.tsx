@@ -68,12 +68,16 @@ type FleetDailyLimits = {
     usage: { spendUsd: number; turns: number } | null
     capHit: boolean
     ledgerError: boolean
+    // Why a saved change still waits on a restart (paused, cleared, multiplex).
+    restartPending?: string[]
   }>
 }
 
 // Under an agent's cost: today's throttle spend against its daily cap, or a
-// red note when it is not answering until midnight UTC (a limit hit) or at
-// all (a ledger the throttle cannot read). Nothing when there is no usage.
+// red note when it is not answering until midnight UTC (a limit hit, or a
+// raised limit it has not picked up yet) or at all (a ledger the throttle
+// cannot read), plus an orange note while a limits change waits on a
+// restart. Nothing when there is no usage and nothing pending.
 function DailyCapLine({ limits }: { limits?: FleetDailyLimits['agents'][number] }) {
   if (limits?.ledgerError) {
     return (
@@ -82,14 +86,28 @@ function DailyCapLine({ limits }: { limits?: FleetDailyLimits['agents'][number] 
       </div>
     )
   }
-  if (!limits?.usage) return null
+  const pending = limits?.restartPending ?? []
+  if (pending.includes('paused')) {
+    return (
+      <div className="text-xs text-destructive" title="It was paused at its limit when the limits changed and picks up the new ones when it restarts.">
+        daily limit hit: restart to apply
+      </div>
+    )
+  }
+  const pendingNote = pending.length > 0
+    ? <div className="text-xs text-orange-500" title="A daily limits change waits on a restart.">restart pending</div>
+    : null
+  if (!limits?.usage) return pendingNote
   if (limits.capHit) {
-    return <div className="text-xs text-destructive">daily limit hit</div>
+    return <><div className="text-xs text-destructive">daily limit hit</div>{pendingNote}</>
   }
   return (
-    <div className="text-xs text-muted-foreground" title="Today's spend against the daily cap">
-      ${limits.usage.spendUsd.toFixed(2)}{limits.capUsd === null ? '' : ` / $${limits.capUsd.toFixed(2)} cap`}
-    </div>
+    <>
+      <div className="text-xs text-muted-foreground" title="Today's spend against the daily cap">
+        ${limits.usage.spendUsd.toFixed(2)}{limits.capUsd === null ? '' : ` / $${limits.capUsd.toFixed(2)} cap`}
+      </div>
+      {pendingNote}
+    </>
   )
 }
 

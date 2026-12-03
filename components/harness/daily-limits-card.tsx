@@ -6,9 +6,10 @@ import { Gauge, Loader2, Save, RotateCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { busyRefusal, restartAnyway } from '@/lib/restart-outcome'
 import type { DailyLimits, DailyUsage, LedgerRead } from '@/lib/services/daily-limits'
+import type { RestartPendingReason } from '@/lib/services/restart-pending'
 
 type Limits = { spendUsd: number; turns: number }
-type Loaded = { saved: DailyLimits; defaults: Limits; ledger: LedgerRead; multiplex: boolean }
+type Loaded = { saved: DailyLimits; defaults: Limits; ledger: LedgerRead; multiplex: boolean; restartPending: RestartPendingReason[] }
 type Field = 'spendUsd' | 'turns'
 type Draft = { text: string; bad: boolean; touched: boolean }
 
@@ -18,6 +19,16 @@ const usd = (n: number) => `$${n.toFixed(2).replace(/\.00$/, '')}`
 
 export const LEDGER_ERROR_TEXT =
   'Usage ledger unreadable: the agent refuses all messages until it is repaired or removed.'
+export const LEDGER_ERROR_FIX =
+  'Repair or remove throttle/ledger.json in the agent’s data folder. A restart does not fix it.'
+
+// Why a saved change still waits on a restart. Recorded by the server, so
+// it shows again after a reload until the matching restart clears it.
+export const PENDING_TEXT: Record<RestartPendingReason, string> = {
+  paused: 'The agent was paused at its limit when the limits changed, so it picks up the new limits when it restarts.',
+  cleared: 'A cleared limit keeps its old value in the running agent until the agent is recreated.',
+  multiplex: 'This agent serves several profiles and reads its limits only when it starts.',
+}
 
 export function usageLine(usage: DailyUsage | null, limits: { spendUsd: number | null; turns: number | null }): string {
   if (!usage) return 'No usage data.'
@@ -54,8 +65,8 @@ export function DailyLimitsCard({ harnessId }: Props) {
   const empty: Draft = { text: '', bad: false, touched: false }
   const [draft, setDraft] = useState<Record<Field, Draft>>({ spendUsd: empty, turns: empty })
   const [saving, setSaving] = useState(false)
-  // After a save: what the operator needs to know about when it applies.
-  const [note, setNote] = useState<{ text: string; restart: boolean } | null>(null)
+  // After a save that applies without a restart: says when it applies.
+  const [note, setNote] = useState<string | null>(null)
   const [restarting, setRestarting] = useState(false)
 
   function load() {
@@ -83,9 +94,7 @@ export function DailyLimitsCard({ harnessId }: Props) {
     turns: effective(loaded.saved.turns, loaded.defaults.turns),
   }
   const usage = loaded.ledger.state === 'ok' ? loaded.ledger.usage : null
-  const paused = loaded.ledger.state === 'error' || (!!usage && (
-    (limits.spendUsd !== null && usage.spendUsd >= limits.spendUsd) || (limits.turns !== null && usage.turns >= limits.turns)
-  ))
+  const pending = loaded.restartPending ?? []
 
   const fieldEdits = {
     spendUsd: fieldEdit(draft.spendUsd, loaded.saved.spendUsd),
@@ -110,16 +119,11 @@ export function DailyLimitsCard({ harnessId }: Props) {
           toast.success('No changes.')
         } else {
           toast.success('Daily limits saved')
-          const cleared = Object.values(edits).includes(null)
-          if (loaded.multiplex) {
-            setNote({ text: 'Saved. This agent serves several profiles and reads its limits only when it starts. Restart to apply.', restart: true })
-          } else if (cleared) {
-            setNote({ text: 'Saved. A cleared limit keeps its old value in the running agent until it is restarted.', restart: true })
-          } else if (paused) {
-            setNote({ text: 'Saved. The agent is paused, so it only picks up the new limits when it restarts.', restart: true })
-          } else {
-            setNote({ text: 'Saved. The agent picks up the new limits during its next turn.', restart: false })
-          }
+          // Anything that needs a restart comes back from the server in
+          // restartPending on the reload below.
+          setNote(loaded.ledger.state === 'error'
+            ? 'Saved. The agent still answers nothing until its usage ledger is repaired or removed.'
+            : 'Saved. The agent picks up the new limits during its next turn.')
         }
         load()
       } else {
@@ -148,6 +152,7 @@ export function DailyLimitsCard({ harnessId }: Props) {
       if (res.ok) {
         toast.success('Harness restarting with the new limits')
         setNote(null)
+        load()
       } else if (busy) {
         toast.error(busy, restartAnyway(() => handleRestart(true)))
       } else {
@@ -172,7 +177,7 @@ export function DailyLimitsCard({ harnessId }: Props) {
         <h3 className="font-medium text-sm">Daily limits</h3>
       </div>
       {loaded.ledger.state === 'error'
-        ? <p className="text-sm text-destructive">{LEDGER_ERROR_TEXT}</p>
+        ? <p className="text-sm text-destructive">{LEDGER_ERROR_TEXT} {LEDGER_ERROR_FIX}</p>
         : <p className="text-sm">{usageLine(usage, limits)}</p>}
       <div className="grid gap-3 sm:grid-cols-2">
         {fields.map(f => {
@@ -212,8 +217,11 @@ export function DailyLimitsCard({ harnessId }: Props) {
         Blank means the default. The agent picks up a new value during its next turn; clearing a value, an agent
         that serves several profiles, or an agent that is paused at its limit needs a restart.
       </p>
-      {note && <p className={`text-xs ${note.restart ? 'text-orange-500' : 'text-muted-foreground'}`}>{note.text}</p>}
-      {(dirty || note?.restart) && (
+      {note && (pending.length === 0 || loaded.ledger.state === 'error') && <p className="text-xs text-muted-foreground">{note}</p>}
+      {pending.map((r) => (
+        <p key={r} className="text-xs text-orange-500">{PENDING_TEXT[r]} Restart to apply.</p>
+      ))}
+      {(dirty || pending.length > 0) && (
         <div className="flex justify-end gap-2">
           {dirty && (
             <button
@@ -225,7 +233,7 @@ export function DailyLimitsCard({ harnessId }: Props) {
               Save
             </button>
           )}
-          {note?.restart && !dirty && (
+          {pending.length > 0 && !dirty && (
             <button
               onClick={() => handleRestart()}
               disabled={restarting}

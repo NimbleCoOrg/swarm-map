@@ -15,9 +15,10 @@ import { invalidHarnessId, refuseDoorAgent, requireHarness } from '@/lib/harness
  * (`saved`: a number, null = no line so `defaults` applies, or 'unreadable'
  * for a hand-edited line), today's usage from the throttle ledger (`ledger`:
  * ok with usage, missing, error when the throttle cannot read it and so
- * refuses every message, or unknown), and whether the gateway multiplexes
- * profiles (`multiplex`). `{ supported: false }` for a runtime other than
- * Hermes.
+ * refuses every message, or unknown), whether the gateway multiplexes
+ * profiles (`multiplex`), and why a saved change still waits on a restart
+ * (`restartPending`: paused, cleared, multiplex). `{ supported: false }` for
+ * a runtime other than Hermes.
  */
 export async function GET(
   _request: Request,
@@ -31,7 +32,14 @@ export async function GET(
   if (harness.runtime !== 'hermes') return NextResponse.json({ supported: false })
   const r = readDailyLimitsFor(harness)
   if (!r.ok) return NextResponse.json({ error: r.error }, { status: r.status })
-  return NextResponse.json({ supported: true, saved: r.saved, defaults: r.defaults, ledger: r.ledger, multiplex: r.multiplex })
+  return NextResponse.json({
+    supported: true,
+    saved: r.saved,
+    defaults: r.defaults,
+    ledger: r.ledger,
+    multiplex: r.multiplex,
+    restartPending: r.restartPending,
+  })
 }
 
 /**
@@ -44,8 +52,10 @@ export async function GET(
  *
  * Does not restart the agent. A single-profile gateway reloads the .env at
  * the start of each agent turn, so a new value applies from the next turn.
- * A removed line keeps its old value in the running agent until the container
- * is recreated, and a multiplexing gateway reads the limits only at start.
+ * When it cannot (an agent paused at its limit, a removed line, a
+ * multiplexing gateway) the save records a restart-pending marker, which
+ * the matching restart clears. A write failure answers 500 and changes
+ * nothing.
  */
 export async function PUT(
   request: Request,

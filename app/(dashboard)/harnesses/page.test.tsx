@@ -125,3 +125,20 @@ describe('a blocked ledger in the fleet table', () => {
     expect(await within(alpha).findByText('blocked: ledger unreadable')).toBeInTheDocument()
   })
 })
+
+describe('a pending restart in the fleet table', () => {
+  it('keeps flagging an agent that is still paused after its cap was raised', async () => {
+    dailyLimits = {
+      agents: [
+        { id: 'h_alpha', capUsd: 40, turnCeiling: 300, usage: { spendUsd: 12, turns: 4 }, capHit: false, ledgerError: false, restartPending: ['paused'] },
+        { id: 'h_beta', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 1, turns: 1 }, capHit: false, ledgerError: false, restartPending: ['cleared'] },
+      ],
+    }
+    render(<HarnessesPage />)
+    const alpha = (await screen.findByText('alpha')).closest('tr')!
+    expect(await within(alpha).findByText('daily limit hit: restart to apply')).toBeInTheDocument()
+    const beta = screen.getByText('beta').closest('tr')!
+    expect(within(beta).getByText('restart pending')).toBeInTheDocument()
+    expect(within(beta).getByText('$1.00 / $10.00 cap')).toBeInTheDocument()
+  })
+})
