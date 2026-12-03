@@ -1,3 +1,5 @@
+<img src="docs/images/swarm-map-banner.png" alt="Swarm Map: multiplayer AI for the cyborg era" width="1280" />
+
 # Swarm Map
 
 **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
