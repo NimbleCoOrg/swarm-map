@@ -66,6 +66,13 @@ export function setEnvLine(env: string, key: string, value: string): string {
   return out.join('\n')
 }
 
+/** Remove every line for a key from .env text. Other lines are kept as they are. */
+export function unsetEnvLine(env: string, key: string): string {
+  const lines = env.split('\n')
+  const isKey = (l: string) => l.startsWith(`${key}=`)
+  return lines.some(isKey) ? lines.filter((l) => !isKey(l)).join('\n') : env
+}
+
 export type DmListChange =
   | { action: 'write'; value: string }
   | { action: 'none' }

@@ -59,6 +59,31 @@ function confirmCopy(action: PendingAction): { title: string; description: strin
   }
 }
 
+type FleetDailyLimits = {
+  agents: Array<{
+    id: string
+    capUsd: number
+    turnCeiling: number
+    usage: { spendUsd: number; turns: number } | null
+    capHit: boolean
+  }>
+}
+
+// Under an agent's cost: today's throttle spend against its daily cap, or a
+// red note once it has hit a daily limit and stopped answering until
+// midnight UTC. Nothing when there is no ledger to read.
+function DailyCapLine({ limits }: { limits?: FleetDailyLimits['agents'][number] }) {
+  if (!limits?.usage) return null
+  if (limits.capHit) {
+    return <div className="text-xs text-destructive">daily limit hit</div>
+  }
+  return (
+    <div className="text-xs text-muted-foreground" title="Today's spend against the daily cap">
+      ${limits.usage.spendUsd.toFixed(2)} / ${limits.capUsd} cap
+    </div>
+  )
+}
+
 type FleetDbHealth = {
   harnesses: Array<{
     harnessId: string
@@ -80,6 +105,9 @@ export default function HarnessesPage() {
   // keep it visible until a human rebuilds.
   const { data: drift } = useApi<FleetDrift>('/api/fleet/drift', 60000)
   const driftById = new Map((drift?.agents ?? []).map((a) => [a.harnessId, a]))
+  // Today's spend against each Hermes agent's daily cap, from its throttle ledger.
+  const { data: dailyLimits } = useApi<FleetDailyLimits>('/api/fleet/daily-limits', 60000)
+  const limitsById = new Map((dailyLimits?.agents ?? []).map((a) => [a.id, a]))
 
   // Door agents are not restarted by "Restart all running": that route drives Hermes agents only.
   const running = harnesses?.filter((h) => h.status === 'running' && !isDoorRuntime(h.runtime)) ?? []
@@ -344,7 +372,10 @@ export default function HarnessesPage() {
                   </td>
                   <td className="px-4 py-3 text-muted-foreground">{h.models?.[0] ?? '—'}</td>
                   {/* null cost/invocations = unknown (migrated, snapshot pending) — '—', never $0 */}
-                  <td className="px-4 py-3 text-right">{h.costToday == null ? '—' : `$${h.costToday.toFixed(2)}`}</td>
+                  <td className="px-4 py-3 text-right">
+                    {h.costToday == null ? '—' : `$${h.costToday.toFixed(2)}`}
+                    <DailyCapLine limits={limitsById.get(h.id)} />
+                  </td>
                   <td className="px-4 py-3 text-right">{h.invocations ?? '—'}</td>
                   <td className="px-4 py-3 text-right">
                     {isDoorRuntime(h.runtime) ? (

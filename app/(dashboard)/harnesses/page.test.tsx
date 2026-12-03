@@ -19,11 +19,13 @@ const FLEET = [
 let posts: string[]
 let bodies: unknown[]
 let bulkResult: unknown
+let dailyLimits: unknown
 
 beforeEach(() => {
   posts = []
   bodies = []
   bulkResult = {}
+  dailyLimits = {}
   vi.mocked(toast.warning).mockClear()
   HTMLDialogElement.prototype.showModal = vi.fn()
   HTMLDialogElement.prototype.close = vi.fn()
@@ -32,7 +34,7 @@ beforeEach(() => {
       posts.push(url)
       bodies.push(init.body ? JSON.parse(init.body as string) : undefined)
     }
-    const body = url === '/api/harnesses' ? FLEET : url === '/api/harnesses/restart-running' ? bulkResult : {}
+    const body = url === '/api/harnesses' ? FLEET : url === '/api/harnesses/restart-running' ? bulkResult : url === '/api/fleet/daily-limits' ? dailyLimits : {}
     return { ok: true, status: 200, statusText: 'OK', json: async () => body }
   }))
 })
@@ -94,5 +96,21 @@ describe('fleet table actions', () => {
     opts.action.onClick()
     await waitFor(() => expect(posts).toEqual(['/api/harnesses/restart-running', '/api/harnesses/h_beta/restart']))
     expect(bodies[1]).toEqual({ mode: 'quick', force: true })
+  })
+})
+
+describe('daily limits in the fleet table', () => {
+  it('shows spend against the cap, and flags an agent that hit a daily limit', async () => {
+    dailyLimits = {
+      agents: [
+        { id: 'h_alpha', capUsd: 40, turnCeiling: 300, usage: { spendUsd: 1.5, turns: 4 }, capHit: false },
+        { id: 'h_beta', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 12, turns: 50 }, capHit: true },
+      ],
+    }
+    render(<HarnessesPage />)
+    const alpha = (await screen.findByText('alpha')).closest('tr')!
+    expect(await within(alpha).findByText('$1.50 / $40 cap')).toBeInTheDocument()
+    const beta = screen.getByText('beta').closest('tr')!
+    expect(within(beta).getByText('daily limit hit')).toBeInTheDocument()
   })
 })

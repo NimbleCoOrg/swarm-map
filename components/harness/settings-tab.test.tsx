@@ -9,6 +9,7 @@ import { SettingsTab } from './settings-tab'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
 vi.mock('./tuning-card', () => ({ TuningCard: () => null }))
+vi.mock('./daily-limits-card', () => ({ DailyLimitsCard: () => null }))
 vi.mock('./chat-updates-card', () => ({ ChatUpdatesCard: () => null }))
 
 const STORED = {

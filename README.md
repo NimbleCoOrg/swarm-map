@@ -58,7 +58,8 @@ The [Getting Started guide](docs/getting-started.md) walks through a first agent
 - **Memory scope.** Per-channel or global, per agent.
 - **Fleet view.** Health, CPU, memory, cost and session counts. Start, stop, restart, rebuild or purge a container.
 - **Keys.** Stored encrypted at rest (AES-256-GCM) with a key kept on the machine.
-- **Budgets.** A monthly budget per key, shown against spend. Hermes agents are not throttled when it runs out. Door agents are.
+- **Daily limits.** A daily spend cap and turn ceiling per Hermes agent, on its Settings tab, with today's usage. When either is reached the agent stops answering until midnight UTC. The fleet table shows each agent's spend against its cap. A change applies when the container is recreated.
+- **Budgets.** A monthly budget per key, shown against spend. It is a label only: Hermes agents are held by their daily limits instead. Door agents stop at their budget.
 - **Audit log.** Who changed what, and when.
 - **Base package.** Plugins, skills and hooks installed into each agent, with a drift report and an add-only sync.
 
@@ -119,6 +120,9 @@ Calls need the `hsm_session` cookie from `POST /api/auth/login` with `{ "token":
 | `POST` | `/api/harnesses/:id/start` | Start |
 | `POST` | `/api/harnesses/restart-running` | Quick-restart every running agent. Agents that are mid-task are left running and listed in `skipped`, unless the body is `{ force: true }` |
 | `GET` | `/api/harnesses/:id/logs` | Logs (`?lines=100`) |
+| `GET` | `/api/harnesses/:id/daily-limits` | Daily spend cap and turn ceiling as saved (`null` = default), as running, and today's usage |
+| `PUT` | `/api/harnesses/:id/daily-limits` | Set them (`{ values: { spendUsd?, turns? }, expected? }`, `null` clears a value). Does not restart: recreate the agent to apply |
+| `GET` | `/api/fleet/daily-limits` | Each Hermes agent's caps, today's usage, and whether it hit a limit today |
 | `GET` | `/api/harnesses/:id/models` | Model cascade: `chain` (primary first, then the `fallback_providers` rows), `primaryEntry`, `primaryDuplicatedAsRow0`, raw `fallbackProviders` |
 | `PUT` | `/api/harnesses/:id/models` | Update the cascade (`{ chain: [...], expected_chain?: [...] }`, `chain[0]` is the primary). `{ cascade: [...] }` is still accepted. `{ fallback_providers: [...] }` rewrites the fallback rows only and answers 409 on a file with no primary |
 | `POST` | `/api/harnesses/:id/duplicate` | Copy an agent's config (`{ name }`) |
