@@ -103,14 +103,25 @@ describe('daily limits in the fleet table', () => {
   it('shows spend against the cap, and flags an agent that hit a daily limit', async () => {
     dailyLimits = {
       agents: [
-        { id: 'h_alpha', capUsd: 40, turnCeiling: 300, usage: { spendUsd: 1.5, turns: 4 }, capHit: false },
-        { id: 'h_beta', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 12, turns: 50 }, capHit: true },
+        { id: 'h_alpha', capUsd: 40, turnCeiling: 300, usage: { spendUsd: 1.5, turns: 4 }, capHit: false, ledgerError: false },
+        { id: 'h_beta', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 12, turns: 50 }, capHit: true, ledgerError: false },
       ],
     }
     render(<HarnessesPage />)
     const alpha = (await screen.findByText('alpha')).closest('tr')!
-    expect(await within(alpha).findByText('$1.50 / $40 cap')).toBeInTheDocument()
+    expect(await within(alpha).findByText('$1.50 / $40.00 cap')).toBeInTheDocument()
     const beta = screen.getByText('beta').closest('tr')!
     expect(within(beta).getByText('daily limit hit')).toBeInTheDocument()
+  })
+})
+
+describe('a blocked ledger in the fleet table', () => {
+  it('shows an agent whose ledger is unreadable as blocked', async () => {
+    dailyLimits = {
+      agents: [{ id: 'h_alpha', capUsd: 10, turnCeiling: 300, usage: null, capHit: false, ledgerError: true }],
+    }
+    render(<HarnessesPage />)
+    const alpha = (await screen.findByText('alpha')).closest('tr')!
+    expect(await within(alpha).findByText('blocked: ledger unreadable')).toBeInTheDocument()
   })
 })

@@ -62,24 +62,33 @@ function confirmCopy(action: PendingAction): { title: string; description: strin
 type FleetDailyLimits = {
   agents: Array<{
     id: string
-    capUsd: number
-    turnCeiling: number
+    // null when the saved line is one the page does not interpret.
+    capUsd: number | null
+    turnCeiling: number | null
     usage: { spendUsd: number; turns: number } | null
     capHit: boolean
+    ledgerError: boolean
   }>
 }
 
 // Under an agent's cost: today's throttle spend against its daily cap, or a
-// red note once it has hit a daily limit and stopped answering until
-// midnight UTC. Nothing when there is no ledger to read.
+// red note when it is not answering until midnight UTC (a limit hit) or at
+// all (a ledger the throttle cannot read). Nothing when there is no usage.
 function DailyCapLine({ limits }: { limits?: FleetDailyLimits['agents'][number] }) {
+  if (limits?.ledgerError) {
+    return (
+      <div className="text-xs text-destructive" title="The usage ledger is unreadable: the agent refuses all messages until it is repaired or removed.">
+        blocked: ledger unreadable
+      </div>
+    )
+  }
   if (!limits?.usage) return null
   if (limits.capHit) {
     return <div className="text-xs text-destructive">daily limit hit</div>
   }
   return (
     <div className="text-xs text-muted-foreground" title="Today's spend against the daily cap">
-      ${limits.usage.spendUsd.toFixed(2)} / ${limits.capUsd} cap
+      ${limits.usage.spendUsd.toFixed(2)}{limits.capUsd === null ? '' : ` / $${limits.capUsd.toFixed(2)} cap`}
     </div>
   )
 }

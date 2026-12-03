@@ -1,20 +1,28 @@
 import fs from 'fs'
 import path from 'path'
 import { services } from '@/lib/services'
-import { tuningDataDir } from '@/lib/services/tuning-writer'
+import { readScalar, tuningDataDir } from '@/lib/services/tuning-writer'
 import { readEnvValue } from '@/lib/services/discord-thread-gate'
-import { setEnvLine, unsetEnvLine } from '@/lib/surfaces/dm-allowlist'
-import type { DockerService } from '@/lib/services/docker'
+import { writeFileAtomic } from '@/lib/services/atomic-file'
+import { isAnyEnvLineFor, setEnvLine, unsetEnvLine } from '@/lib/surfaces/dm-allowlist'
+import type { Harness } from '@/lib/types'
 
 /**
  * Daily limits: the per-agent spend cap and turn ceiling that the Hermes
  * gateway throttle (gateway/inbound_throttle.py) enforces. When either is
  * reached the agent stops answering until UTC midnight.
  *
- * Both are read from the agent's .env, which compose loads through env_file,
- * so a change takes effect when the container is recreated. Usage comes from
- * the throttle's ledger at `<data dir>/throttle/ledger.json`.
+ * The throttle reads both with os.getenv when it checks a message. A
+ * single-profile gateway reloads the agent's .env into its environment at the
+ * start of every agent turn (gateway/run.py,
+ * _reload_runtime_env_preserving_config_authority), so a saved value applies
+ * from the next turn without a restart. Two cases need a restart instead:
+ *  - a multiplexing gateway (gateway.multiplex_profiles) never reloads .env
+ *    into its environment, so it reads the limits only at start;
+ *  - a removed line is not unset by the reload, so the old value stays until
+ *    the container is recreated (compose's env_file is read at create).
  *
+ * Usage comes from the throttle ledger at `<data dir>/throttle/ledger.json`.
  * Only the two throttle lines are ever read from or written to the .env;
  * every other line, comment and the order are kept as they are, and no other
  * value leaves this module.
@@ -22,44 +30,71 @@ import type { DockerService } from '@/lib/services/docker'
 
 export const SPEND_VAR = 'GATEWAY_THROTTLE_DAILY_SPEND_USD'
 export const TURNS_VAR = 'GATEWAY_THROTTLE_DAILY_TURN_CEILING'
+const MULTIPLEX_VAR = 'GATEWAY_MULTIPLEX_PROFILES'
 
-/** What the throttle uses when the line is absent or unreadable. */
+/** What the throttle uses when the line is absent. */
 export const DAILY_LIMIT_DEFAULTS = { spendUsd: 10, turns: 300 } as const
 
 export const DAILY_LIMIT_MAX = { spendUsd: 1000, turns: 10000 } as const
 
-/** null = no line in the .env, so the throttle's default applies. */
-export type DailyLimits = { spendUsd: number | null; turns: number | null }
+/** The ledger is a few dozen bytes; anything past this is not read. */
+export const LEDGER_MAX_BYTES = 64 * 1024
+
+/**
+ * A saved limit: a number, null when there is no line (the default applies),
+ * or 'unreadable' for a hand-edited line this page will not interpret.
+ */
+export type LimitValue = number | null | 'unreadable'
+export type DailyLimits = { spendUsd: LimitValue; turns: LimitValue }
 /** A number sets the line; null removes it. */
-export type DailyLimitEdits = Partial<DailyLimits>
+export type DailyLimitEdits = Partial<{ spendUsd: number | null; turns: number | null }>
 export type DailyUsage = { spendUsd: number; turns: number }
+/**
+ * missing: no ledger yet (the throttle starts a fresh day).
+ * error: a ledger the throttle cannot read. It then refuses every message
+ * until the file is repaired or removed.
+ * unknown: there is a ledger, but it was not read (too large to be one).
+ */
+export type LedgerRead =
+  | { state: 'ok'; usage: DailyUsage }
+  | { state: 'missing' }
+  | { state: 'error' }
+  | { state: 'unknown' }
 
 type Fail = { ok: false; status: 400 | 404 | 409; error: string }
 
-// The throttle's own parsing: float() / int() of the stripped value, and a
-// negative falls back to the default. int() refuses "40.5", so turns must be
-// digits only.
-function parseSpend(raw: string | undefined): number | null {
-  const v = raw?.trim()
-  if (!v) return null
-  const n = Number(v)
-  return Number.isFinite(n) && n >= 0 ? n : null
-}
+const KEYS = [['spendUsd', SPEND_VAR], ['turns', TURNS_VAR]] as const
 
-function parseTurns(raw: string | undefined): number | null {
-  const v = raw?.trim()
-  if (!v || !/^[+]?\d+$/.test(v)) return null
+const linesFor = (env: string, varName: string) =>
+  env.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => isAnyEnvLineFor(l, varName))
+
+// Only the plain forms this page writes are read. A value the runtime might
+// read differently from what this page would show (inf, 0x10, 1_0, -1, an
+// `export` or spaced line) is reported as unreadable rather than guessed at.
+function readLimit(env: string, varName: string, integer: boolean): LimitValue {
+  const lines = linesFor(env, varName)
+  if (lines.length === 0) return null
+  if (lines.some((l) => !l.startsWith(`${varName}=`))) return 'unreadable'
+  const v = (readEnvValue(env, varName) ?? '').trim()
+  if (v === '') return null
+  if (!(integer ? /^\d+$/ : /^\d+(\.\d+)?$/).test(v)) return 'unreadable'
   return Number(v)
 }
 
 export function readDailyLimits(env: string): DailyLimits {
-  return {
-    spendUsd: parseSpend(readEnvValue(env, SPEND_VAR)),
-    turns: parseTurns(readEnvValue(env, TURNS_VAR)),
-  }
+  return { spendUsd: readLimit(env, SPEND_VAR, false), turns: readLimit(env, TURNS_VAR, true) }
 }
 
-export function validateDailyLimits(edits: DailyLimitEdits): Fail | null {
+/** The limit in force, or null when the saved line is unreadable. */
+export function effectiveLimit(saved: LimitValue, fallback: number): number | null {
+  if (saved === 'unreadable') return null
+  return saved ?? fallback
+}
+
+export function validateDailyLimits(edits: unknown): Fail | null {
+  if (!edits || typeof edits !== 'object' || Array.isArray(edits)) {
+    return { ok: false, status: 400, error: 'values must be an object' }
+  }
   for (const [k, v] of Object.entries(edits)) {
     if (k !== 'spendUsd' && k !== 'turns') return { ok: false, status: 400, error: `Unknown field: ${k}` }
     if (v === null || v === undefined) continue
@@ -80,62 +115,118 @@ export function validateDailyLimits(edits: DailyLimitEdits): Fail | null {
   return null
 }
 
-/** Apply edits to .env text. Unchanged values leave their lines untouched. */
+/** Apply edits to .env text. A value already written as asked leaves the file untouched. */
 export function spliceDailyLimits(env: string, edits: DailyLimitEdits): string {
   let out = env
-  const lines: Array<[keyof DailyLimits, string]> = [['spendUsd', SPEND_VAR], ['turns', TURNS_VAR]]
-  for (const [k, varName] of lines) {
+  for (const [k, varName] of KEYS) {
     if (!(k in edits)) continue
     const v = edits[k]
-    if (v === null || v === undefined) out = unsetEnvLine(out, varName)
-    else if (readEnvValue(out, varName) !== String(v)) out = setEnvLine(out, varName, String(v))
+    if (v === null || v === undefined) {
+      out = unsetEnvLine(out, varName)
+      continue
+    }
+    const current = linesFor(out, varName)
+    if (current.length === 1 && current[0] === `${varName}=${v}`) continue
+    out = setEnvLine(out, varName, String(v), { anyForm: true })
   }
   return out
 }
 
 /**
- * Today's usage from the ledger text, or null when it cannot be read. A
- * ledger from an earlier UTC day means nothing is used today: the throttle
- * starts a fresh day at midnight UTC.
+ * Today's usage from the ledger text, held to the throttle's own checks
+ * (InboundThrottle._read_ledger): a JSON object whose `day` is a string,
+ * `turns` an int and `spend_usd` an int or float. Python's json reads `5.0`
+ * as a float, so `turns` must be written without a fraction or exponent; a
+ * JSON boolean is an int there and passes. A ledger from an earlier UTC day
+ * means nothing is used today.
  */
-export function parseLedger(text: string, today: string): DailyUsage | null {
+export function parseLedger(text: string, today: string): LedgerRead {
+  const sources: Record<string, string> = {}
+  const reviver = (key: string, value: unknown, ctx?: { source?: string }) => {
+    if (ctx?.source !== undefined && key === 'turns') sources[key] = ctx.source
+    return value
+  }
   let data: unknown
   try {
-    data = JSON.parse(text)
+    data = JSON.parse(text, reviver as (key: string, value: unknown) => unknown)
   } catch {
-    return null
+    return { state: 'error' }
   }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { state: 'error' }
   const { day, turns, spend_usd: spend } = data as { day?: unknown; turns?: unknown; spend_usd?: unknown }
-  if (typeof day !== 'string' || typeof turns !== 'number' || !Number.isInteger(turns)) return null
-  if (typeof spend !== 'number' || !Number.isFinite(spend)) return null
-  if (day !== today) return { spendUsd: 0, turns: 0 }
-  return { spendUsd: spend, turns }
+  if (typeof day !== 'string') return { state: 'error' }
+  let t: number
+  if (typeof turns === 'boolean') t = Number(turns)
+  else if (typeof turns === 'number' && /^-?\d+$/.test(sources.turns ?? String(turns))) t = turns
+  else return { state: 'error' }
+  let s: number
+  if (typeof spend === 'boolean') s = Number(spend)
+  else if (typeof spend === 'number') s = spend
+  else return { state: 'error' }
+  if (day !== today) return { state: 'ok', usage: { spendUsd: 0, turns: 0 } }
+  return { state: 'ok', usage: { spendUsd: s, turns: t } }
 }
 
 function utcDay(now = new Date()): string {
   return now.toISOString().slice(0, 10)
 }
 
-/** Today's usage for an agent's data dir, or null when there is no readable ledger. */
-export function readUsage(dataDir: string): DailyUsage | null {
+/** Today's usage for an agent's data dir. */
+export function readLedger(dataDir: string): LedgerRead {
+  const file = path.join(dataDir, 'throttle', 'ledger.json')
+  let fd: number | undefined
   try {
-    return parseLedger(fs.readFileSync(path.join(dataDir, 'throttle', 'ledger.json'), 'utf-8'), utcDay())
-  } catch {
-    return null
+    fd = fs.openSync(file, 'r')
+    if (fs.fstatSync(fd).size > LEDGER_MAX_BYTES) return { state: 'unknown' }
+    const buf = Buffer.alloc(LEDGER_MAX_BYTES + 1)
+    const n = fs.readSync(fd, buf, 0, buf.length, 0)
+    if (n > LEDGER_MAX_BYTES) return { state: 'unknown' }
+    return parseLedger(buf.subarray(0, n).toString('utf-8'), utcDay())
+  } catch (err) {
+    // A missing ledger is a fresh day to the throttle; any other failure to
+    // read it (permissions, a directory in its place) makes it refuse.
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'error' }
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch {}
+    }
   }
+}
+
+const TRUTHY = new Set(['1', 'true', 'yes', 'on'])
+const FALSY = new Set(['0', 'false', 'no', 'off'])
+
+/**
+ * Whether the agent's gateway multiplexes profiles, from the same places it
+ * looks (gateway/config.py): GATEWAY_MULTIPLEX_PROFILES in the .env wins when
+ * it is a recognised token, else `multiplex_profiles` at the top of
+ * config.yaml or under `gateway:`. A value set only in the compose file is
+ * not seen here.
+ */
+export function readMultiplex(env: string, configYaml: string | null): boolean {
+  const fromEnv = (readEnvValue(env, MULTIPLEX_VAR) ?? '').trim().toLowerCase()
+  if (TRUTHY.has(fromEnv)) return true
+  if (FALSY.has(fromEnv)) return false
+  if (!configYaml) return false
+  const top = configYaml.split('\n').filter((l) => /^multiplex_profiles\s*:/.test(l)).at(-1)
+  const raw = top !== undefined
+    ? top.replace(/^multiplex_profiles\s*:/, '').replace(/\s+#.*$/, '').trim().replace(/^["']|["']$/g, '')
+    : readScalar(configYaml, 'gateway', 'multiplex_profiles')
+  return ['true', 'yes', 'on'].includes((raw ?? '').toLowerCase())
 }
 
 export type DailyLimitsRead = {
   ok: true
   saved: DailyLimits
   defaults: typeof DAILY_LIMIT_DEFAULTS
-  usage: DailyUsage | null
+  ledger: LedgerRead
+  multiplex: boolean
 }
 
-export function readHarnessDailyLimits(harnessId: string): DailyLimitsRead | Fail {
-  const harness = services.harness.get(harnessId)
-  if (!harness) return { ok: false, status: 404, error: 'Harness not found' }
+type HarnessRef = Pick<Harness, 'name' | 'serviceName'>
+
+/** The daily limits of a harness already in hand. Reads files only. */
+export function readDailyLimitsFor(harness: HarnessRef): DailyLimitsRead | Fail {
   const dataDir = tuningDataDir(harness)
   let env: string
   try {
@@ -143,18 +234,24 @@ export function readHarnessDailyLimits(harnessId: string): DailyLimitsRead | Fai
   } catch {
     return { ok: false, status: 404, error: 'Agent .env not found' }
   }
-  return { ok: true, saved: readDailyLimits(env), defaults: DAILY_LIMIT_DEFAULTS, usage: readUsage(dataDir) }
+  let configYaml: string | null = null
+  try { configYaml = fs.readFileSync(path.join(dataDir, 'config.yaml'), 'utf-8') } catch {}
+  return {
+    ok: true,
+    saved: readDailyLimits(env),
+    defaults: DAILY_LIMIT_DEFAULTS,
+    ledger: readLedger(dataDir),
+    multiplex: readMultiplex(env, configYaml),
+  }
 }
 
 export function applyDailyLimitsToHarness(
-  harnessId: string,
+  harness: HarnessRef & Pick<Harness, 'id'>,
   edits: DailyLimitEdits,
   opts: { who: string; expected?: Partial<DailyLimits> },
 ): ({ ok: true; unchanged: boolean; saved: DailyLimits }) | Fail {
   const bad = validateDailyLimits(edits)
   if (bad) return bad
-  const harness = services.harness.get(harnessId)
-  if (!harness) return { ok: false, status: 404, error: 'Harness not found' }
   const envPath = path.join(tuningDataDir(harness), '.env')
 
   let content: string
@@ -177,51 +274,11 @@ export function applyDailyLimitsToHarness(
   const next = spliceDailyLimits(content, edits)
   if (next === content) return { ok: true, unchanged: true, saved: before }
 
-  fs.writeFileSync(envPath, next, { mode: 0o600 })
+  writeFileAtomic(envPath, next)
   const after = readDailyLimits(next)
   const changes = Object.fromEntries(
-    (['spendUsd', 'turns'] as const)
-      .filter((k) => before[k] !== after[k])
-      .map((k) => [k === 'spendUsd' ? SPEND_VAR : TURNS_VAR, { from: before[k], to: after[k] }]),
+    KEYS.filter(([k]) => before[k] !== after[k]).map(([k, varName]) => [varName, { from: before[k], to: after[k] }]),
   )
-  services.audit.append({ who: opts.who, what: 'harness.daily-limits.update', target: harnessId, meta: changes })
+  services.audit.append({ who: opts.who, what: 'harness.daily-limits.update', target: harness.id, meta: changes })
   return { ok: true, unchanged: false, saved: after }
-}
-
-/**
- * One throttle variable as the running container has it. Asks for that one
- * variable only (`printenv NAME`), never the whole environment. printenv
- * exits 1 with no output when the variable is unset; any error from docker
- * itself (container stopped, missing, timed out) means "unknown".
- */
-export async function readRunningLimit(
-  docker: Pick<DockerService, 'execInContainer'>,
-  container: string,
-  varName: typeof SPEND_VAR | typeof TURNS_VAR,
-): Promise<{ known: true; value: string | null } | { known: false }> {
-  try {
-    const out = await docker.execInContainer(container, ['printenv', varName], 5000)
-    return { known: true, value: out.trim() }
-  } catch (err) {
-    const e = err as { code?: unknown; stderr?: unknown }
-    if (e.code === 1 && !String(e.stderr ?? '').trim()) return { known: true, value: null }
-    return { known: false }
-  }
-}
-
-/** The values the running container enforces, or null when they cannot be read. */
-export async function readRunningLimits(
-  docker: Pick<DockerService, 'execInContainer'>,
-  container: string | undefined,
-): Promise<{ spendUsd: number; turns: number } | null> {
-  if (!container) return null
-  const [spend, turns] = await Promise.all([
-    readRunningLimit(docker, container, SPEND_VAR),
-    readRunningLimit(docker, container, TURNS_VAR),
-  ])
-  if (!spend.known || !turns.known) return null
-  return {
-    spendUsd: parseSpend(spend.value ?? undefined) ?? DAILY_LIMIT_DEFAULTS.spendUsd,
-    turns: parseTurns(turns.value ?? undefined) ?? DAILY_LIMIT_DEFAULTS.turns,
-  }
 }

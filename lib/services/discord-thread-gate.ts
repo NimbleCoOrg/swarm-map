@@ -35,6 +35,7 @@
 import fs from 'fs'
 import path from 'path'
 import { SURFACES } from '@/lib/surfaces/registry'
+import { writeFileAtomic } from './atomic-file'
 
 export const DISCORD_THREAD_GATE_VAR = SURFACES.discord.behavior.threadRequireMention!
 
@@ -242,8 +243,8 @@ export function healDiscordThreadGates(
       const env = fs.readFileSync(envPath, 'utf-8')
       const next = ensureDiscordThreadGate(env)
       if (next === env) continue
-      // writeFileSync on an existing path keeps its mode (0600 for agent .envs).
-      fs.writeFileSync(envPath, next)
+      // Atomic, and keeps the file's mode (0600 for agent .envs) and owner.
+      writeFileAtomic(envPath, next)
       result.healed.push(t.name)
     } catch (err) {
       result.failed.push(t.name)

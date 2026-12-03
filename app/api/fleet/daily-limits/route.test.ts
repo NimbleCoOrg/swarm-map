@@ -11,10 +11,16 @@ const AGENTS = [
   { id: 'h_c', name: 'c', runtime: 'hermes', serviceName: 'hermes-c' },
   { id: 'h_p', name: 'p', runtime: 'claude-code-proxy' },
 ]
+// Stands in for HarnessService discovery: in production list() runs a full
+// Docker discovery and get() is list().find(), so every call is counted.
+const discovery = vi.hoisted(() => ({ runs: 0 }))
 
 vi.mock('@/lib/services', () => ({
   services: {
-    harness: { list: () => AGENTS, get: (id: string) => AGENTS.find((a) => a.id === id) },
+    harness: {
+      list: () => { discovery.runs++; return AGENTS },
+      get: (id: string) => { discovery.runs++; return AGENTS.find((a) => a.id === id) },
+    },
     docker: { execInContainer: vi.fn() },
   },
 }))
@@ -25,36 +31,59 @@ vi.mock('@/lib/services/harness', async () => {
 
 import { GET } from './route'
 import { services } from '@/lib/services'
-import { SPEND_VAR } from '@/lib/services/daily-limits'
+import { SPEND_VAR, TURNS_VAR } from '@/lib/services/daily-limits'
 
 const today = () => new Date().toISOString().slice(0, 10)
-function agentDir(service: string, env: string, ledger?: unknown) {
+function agentDir(service: string, env: string, ledger?: string) {
   const dir = path.join(root, service)
   fs.mkdirSync(path.join(dir, 'throttle'), { recursive: true })
   fs.writeFileSync(path.join(dir, '.env'), env)
-  if (ledger !== undefined) fs.writeFileSync(path.join(dir, 'throttle', 'ledger.json'), JSON.stringify(ledger))
+  if (ledger !== undefined) fs.writeFileSync(path.join(dir, 'throttle', 'ledger.json'), ledger)
 }
 
-beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-fleet-limits-')) })
+beforeEach(() => {
+  discovery.runs = 0
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-fleet-limits-'))
+})
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
 describe('GET /api/fleet/daily-limits', () => {
+  it('runs one discovery per request, however many agents there are', async () => {
+    agentDir('hermes-a', 'X=1\n')
+    agentDir('hermes-b', 'X=1\n')
+    agentDir('hermes-c', 'X=1\n')
+    await GET()
+    expect(discovery.runs).toBe(1)
+  })
+
   it('lists each Hermes agent against its cap and flags the ones that hit it', async () => {
-    agentDir('hermes-a', `${SPEND_VAR}=5\n`, { day: today(), turns: 3, spend_usd: 5.01 })
-    agentDir('hermes-b', 'X=1\n', { day: '2000-01-01', turns: 999, spend_usd: 999 })
+    agentDir('hermes-a', `${SPEND_VAR}=5\n`, JSON.stringify({ day: today(), turns: 3, spend_usd: 5.01 }))
+    agentDir('hermes-b', 'X=1\n', JSON.stringify({ day: '2000-01-01', turns: 999, spend_usd: 999 }))
     agentDir('hermes-c', 'X=1\n')
     const body = await (await GET()).json()
     expect(body.agents).toEqual([
-      { id: 'h_a', capUsd: 5, turnCeiling: 300, usage: { spendUsd: 5.01, turns: 3 }, capHit: true },
-      { id: 'h_b', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 0, turns: 0 }, capHit: false },
-      { id: 'h_c', capUsd: 10, turnCeiling: 300, usage: null, capHit: false },
+      { id: 'h_a', capUsd: 5, turnCeiling: 300, usage: { spendUsd: 5.01, turns: 3 }, capHit: true, ledgerError: false },
+      { id: 'h_b', capUsd: 10, turnCeiling: 300, usage: { spendUsd: 0, turns: 0 }, capHit: false, ledgerError: false },
+      { id: 'h_c', capUsd: 10, turnCeiling: 300, usage: null, capHit: false, ledgerError: false },
     ])
     expect(services.docker.execInContainer).not.toHaveBeenCalled()
   })
 
   it('flags an agent that hit its turn ceiling', async () => {
-    agentDir('hermes-a', 'GATEWAY_THROTTLE_DAILY_TURN_CEILING=3\n', { day: today(), turns: 3, spend_usd: 0.2 })
+    agentDir('hermes-a', `${TURNS_VAR}=3\n`, JSON.stringify({ day: today(), turns: 3, spend_usd: 0.2 }))
     const body = await (await GET()).json()
     expect(body.agents[0]).toMatchObject({ id: 'h_a', turnCeiling: 3, capHit: true })
+  })
+
+  it('flags an agent whose ledger the throttle cannot read', async () => {
+    agentDir('hermes-a', 'X=1\n', `{"day": "${today()}", "turns": 3.0, "spend_usd": 0.2}`)
+    const body = await (await GET()).json()
+    expect(body.agents[0]).toMatchObject({ id: 'h_a', usage: null, ledgerError: true, capHit: false })
+  })
+
+  it('reports an unreadable saved cap as null rather than guessing', async () => {
+    agentDir('hermes-a', `${SPEND_VAR}=inf\n`)
+    const body = await (await GET()).json()
+    expect(body.agents[0]).toMatchObject({ id: 'h_a', capUsd: null })
   })
 })

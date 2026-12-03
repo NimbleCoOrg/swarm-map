@@ -6,7 +6,10 @@
  * The properties that matter on a live fleet:
  *  - a save changes only the two throttle lines, never another line,
  *  - a value the throttle would ignore or misread never reaches disk,
- *  - a ledger that is missing, stale or malformed reads safely,
+ *  - a hand-edited line is reported, not guessed at, and a clear removes it
+ *    in every form,
+ *  - a ledger the throttle cannot read is reported as blocking, not as
+ *    "no data",
  *  - nothing but the two throttle values ever leaves the .env.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
@@ -15,13 +18,10 @@ import path from 'path'
 import os from 'os'
 
 let tmpDir = ''
-const mockGet = vi.fn((id: string) =>
-  id === 'h_test' ? { id: 'h_test', name: 'test', runtime: 'hermes', serviceName: 'hermes-test' } : undefined
-)
 
 vi.mock('@/lib/services', () => ({
   services: {
-    harness: { get: (id: string) => mockGet(id) },
+    harness: { get: vi.fn(), list: vi.fn() },
     audit: { append: vi.fn() },
   },
 }))
@@ -35,15 +35,18 @@ import {
   SPEND_VAR,
   TURNS_VAR,
   DAILY_LIMIT_DEFAULTS,
+  LEDGER_MAX_BYTES,
   readDailyLimits,
   spliceDailyLimits,
   validateDailyLimits,
   parseLedger,
-  readHarnessDailyLimits,
+  readMultiplex,
+  readDailyLimitsFor,
   applyDailyLimitsToHarness,
-  readRunningLimit,
 } from '../daily-limits'
 import { services } from '@/lib/services'
+
+const HARNESS = { id: 'h_test', name: 'test', serviceName: 'hermes-test' }
 
 const ENV = [
   '# agent env',
@@ -66,14 +69,27 @@ describe('readDailyLimits', () => {
     expect(readDailyLimits(`${SPEND_VAR}=\n${TURNS_VAR}=  \n`)).toEqual({ spendUsd: null, turns: null })
   })
 
-  it('reads null where the throttle would fall back to its default', () => {
-    // int("40.5") and a negative both fall back in the runtime.
-    expect(readDailyLimits(`${SPEND_VAR}=abc\n${TURNS_VAR}=40.5\n`)).toEqual({ spendUsd: null, turns: null })
-    expect(readDailyLimits(`${SPEND_VAR}=-1\n${TURNS_VAR}=-3\n`)).toEqual({ spendUsd: null, turns: null })
-  })
-
   it('reads a quoted value and ignores a commented-out line', () => {
     expect(readDailyLimits(`# ${SPEND_VAR}=99\n${TURNS_VAR}="120"\n`)).toEqual({ spendUsd: null, turns: 120 })
+  })
+
+  it.each([
+    ['inf'], ['nan'], ['0x10'], ['1_0'], ['-1'], ['1e3'], ['abc'], ['10.'],
+  ])('reports a spend value of %s as unreadable', (v) => {
+    expect(readDailyLimits(`${SPEND_VAR}=${v}\n`).spendUsd).toBe('unreadable')
+  })
+
+  it('reports a fractional turn ceiling as unreadable', () => {
+    expect(readDailyLimits(`${TURNS_VAR}=40.5\n`).turns).toBe('unreadable')
+  })
+
+  it.each([
+    [`export ${SPEND_VAR}=5`],
+    [`  ${SPEND_VAR}=5`],
+    [`${SPEND_VAR} = 5`],
+    [`${SPEND_VAR}=5\nexport ${SPEND_VAR}=6`],
+  ])('reports a hand-written line form as unreadable: %j', (line) => {
+    expect(readDailyLimits(line + '\n').spendUsd).toBe('unreadable')
   })
 })
 
@@ -99,12 +115,16 @@ describe('validateDailyLimits', () => {
     [{ turns: 1.5 }],
     [{ turns: 10001 }],
     [{ turns: '300' }],
+    [[]],
+    [[5]],
+    [null],
+    ['5'],
   ])('refuses %j', (edits) => {
-    expect(validateDailyLimits(edits as never)).toMatchObject({ ok: false, status: 400 })
+    expect(validateDailyLimits(edits)).toMatchObject({ ok: false, status: 400 })
   })
 
   it('refuses an unknown field', () => {
-    expect(validateDailyLimits({ budget: 5 } as never)).toMatchObject({ ok: false, status: 400 })
+    expect(validateDailyLimits({ budget: 5 })).toMatchObject({ ok: false, status: 400 })
   })
 })
 
@@ -115,20 +135,34 @@ describe('spliceDailyLimits', () => {
   })
 
   it('appends a missing line at the end', () => {
-    const out = spliceDailyLimits(ENV, { turns: 500 })
-    expect(out.startsWith(ENV.trimEnd())).toBe(true)
-    expect(out.endsWith(`\n${TURNS_VAR}=500\n`)).toBe(true)
+    expect(spliceDailyLimits(ENV, { turns: 500 })).toBe(`${ENV}${TURNS_VAR}=500\n`)
+  })
+
+  it('keeps trailing blank lines and the file’s CRLF line ending when appending', () => {
+    expect(spliceDailyLimits('A=1\n\n\n', { turns: 5 })).toBe(`A=1\n\n\n${TURNS_VAR}=5\n`)
+    expect(spliceDailyLimits('A=1\r\nB=2', { turns: 5 })).toBe(`A=1\r\nB=2\r\n${TURNS_VAR}=5\r\n`)
+    expect(spliceDailyLimits('', { turns: 5 })).toBe(`${TURNS_VAR}=5\n`)
   })
 
   it('removes the line on null, leaving every other line as it was', () => {
-    const out = spliceDailyLimits(ENV, { spendUsd: null })
-    expect(out).toBe(ENV.replace(`${SPEND_VAR}=25\n`, ''))
+    expect(spliceDailyLimits(ENV, { spendUsd: null })).toBe(ENV.replace(`${SPEND_VAR}=25\n`, ''))
   })
 
   it('removes duplicate lines too, so compose cannot keep a stale one', () => {
     const env = `${SPEND_VAR}=5\nA=1\n${SPEND_VAR}=7\n`
     expect(spliceDailyLimits(env, { spendUsd: null })).toBe('A=1\n')
     expect(spliceDailyLimits(env, { spendUsd: 9 })).toBe(`${SPEND_VAR}=9\nA=1\n`)
+  })
+
+  it('clears and replaces export, indented and spaced lines too', () => {
+    const env = `A=1\nexport ${SPEND_VAR}=5\n  ${SPEND_VAR} = 6\nB=2\n`
+    expect(spliceDailyLimits(env, { spendUsd: null })).toBe('A=1\nB=2\n')
+    expect(spliceDailyLimits(env, { spendUsd: 9 })).toBe(`A=1\n${SPEND_VAR}=9\nB=2\n`)
+  })
+
+  it('does not touch a different key that shares a prefix', () => {
+    const env = `${SPEND_VAR}_OLD=5\n`
+    expect(spliceDailyLimits(env, { spendUsd: null })).toBe(env)
   })
 
   it('is byte-identical when nothing changes', () => {
@@ -147,12 +181,17 @@ describe('parseLedger', () => {
 
   it('reads today’s usage', () => {
     expect(parseLedger('{"day": "2030-01-15", "turns": 18, "spend_usd": 7.125}', today))
-      .toEqual({ turns: 18, spendUsd: 7.125 })
+      .toEqual({ state: 'ok', usage: { turns: 18, spendUsd: 7.125 } })
+  })
+
+  it('reads an int spend and a boolean turn count the way Python does', () => {
+    expect(parseLedger('{"day": "2030-01-15", "turns": true, "spend_usd": 3}', today))
+      .toEqual({ state: 'ok', usage: { turns: 1, spendUsd: 3 } })
   })
 
   it('reads a stale day as zero used today', () => {
     expect(parseLedger('{"day": "2030-01-14", "turns": 299, "spend_usd": 9.9}', today))
-      .toEqual({ turns: 0, spendUsd: 0 })
+      .toEqual({ state: 'ok', usage: { turns: 0, spendUsd: 0 } })
   })
 
   it.each([
@@ -161,107 +200,139 @@ describe('parseLedger', () => {
     ['null'],
     ['{"day": 1, "turns": 2, "spend_usd": 3}'],
     ['{"day": "2030-01-15", "turns": 1.5, "spend_usd": 3}'],
+    ['{"day": "2030-01-15", "turns": 5.0, "spend_usd": 3}'],
+    ['{"day": "2030-01-15", "turns": 5e0, "spend_usd": 3}'],
     ['{"day": "2030-01-15", "turns": 1, "spend_usd": "3"}'],
     ['{"day": "2030-01-15", "turns": 1}'],
-  ])('reads %s as no data', (text) => {
-    expect(parseLedger(text, today)).toBeNull()
+  ])('reads %s as a ledger error', (text) => {
+    expect(parseLedger(text, today)).toEqual({ state: 'error' })
   })
 
-  it('returns only the three ledger fields', () => {
-    const r = parseLedger('{"day": "2030-01-15", "turns": 1, "spend_usd": 2, "extra": "x"}', today)
-    expect(r).toEqual({ turns: 1, spendUsd: 2 })
-  })
-})
-
-describe('readRunningLimit', () => {
-  const docker = (impl: () => Promise<string>) => ({ execInContainer: vi.fn(impl) })
-
-  it('asks the container for exactly one variable', async () => {
-    const d = docker(async () => '40\n')
-    expect(await readRunningLimit(d, 'hermes-test', SPEND_VAR)).toEqual({ known: true, value: '40' })
-    expect(d.execInContainer).toHaveBeenCalledWith('hermes-test', ['printenv', SPEND_VAR], expect.any(Number))
+  it('checks the schema before the day, as the throttle does', () => {
+    expect(parseLedger('{"day": "2030-01-14", "turns": 5.0, "spend_usd": 3}', today)).toEqual({ state: 'error' })
   })
 
-  it('reads an unset variable (printenv exit 1, no stderr) as unset', async () => {
-    const d = docker(async () => { throw Object.assign(new Error('exit 1'), { code: 1, stderr: '' }) })
-    expect(await readRunningLimit(d, 'hermes-test', SPEND_VAR)).toEqual({ known: true, value: null })
-  })
-
-  it('reads any docker error as unknown', async () => {
-    const d = docker(async () => { throw Object.assign(new Error('x'), { code: 1, stderr: 'Error response from daemon: container is not running' }) })
-    expect(await readRunningLimit(d, 'hermes-test', SPEND_VAR)).toEqual({ known: false })
+  it('returns only the ledger fields', () => {
+    expect(parseLedger('{"day": "2030-01-15", "turns": 1, "spend_usd": 2, "extra": "x"}', today))
+      .toEqual({ state: 'ok', usage: { turns: 1, spendUsd: 2 } })
   })
 })
 
-describe('readHarnessDailyLimits / applyDailyLimitsToHarness', () => {
+describe('readMultiplex', () => {
+  it('is off by default', () => {
+    expect(readMultiplex('A=1\n', null)).toBe(false)
+    expect(readMultiplex('A=1\n', 'model:\n  default: x\n')).toBe(false)
+  })
+
+  it('reads config.yaml at the top level or under gateway:', () => {
+    expect(readMultiplex('', 'multiplex_profiles: true\n')).toBe(true)
+    expect(readMultiplex('', 'gateway:\n  multiplex_profiles: yes\n')).toBe(true)
+    expect(readMultiplex('', 'gateway:\n  multiplex_profiles: false\n')).toBe(false)
+  })
+
+  it('lets a recognised env token win over config.yaml', () => {
+    expect(readMultiplex('GATEWAY_MULTIPLEX_PROFILES=on\n', null)).toBe(true)
+    expect(readMultiplex('GATEWAY_MULTIPLEX_PROFILES=0\n', 'multiplex_profiles: true\n')).toBe(false)
+    expect(readMultiplex('GATEWAY_MULTIPLEX_PROFILES=maybe\n', 'multiplex_profiles: true\n')).toBe(true)
+  })
+})
+
+describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-map-daily-limits-'))
   })
   afterEach(() => {
+    vi.restoreAllMocks()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
   const envPath = () => path.join(tmpDir, '.env')
   const ledgerPath = () => path.join(tmpDir, 'throttle', 'ledger.json')
   const todayUtc = () => new Date().toISOString().slice(0, 10)
+  const writeLedger = (text: string) => {
+    fs.mkdirSync(path.dirname(ledgerPath()), { recursive: true })
+    fs.writeFileSync(ledgerPath(), text)
+  }
 
-  it('reads saved values, defaults and today’s usage', () => {
+  it('reads saved values, defaults, today’s usage and the gateway mode', () => {
     fs.writeFileSync(envPath(), ENV)
-    fs.mkdirSync(path.dirname(ledgerPath()))
-    fs.writeFileSync(ledgerPath(), JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 1.5 }))
-    const r = readHarnessDailyLimits('h_test')
-    expect(r).toEqual({
+    writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 1.5 }))
+    expect(readDailyLimitsFor(HARNESS)).toEqual({
       ok: true,
       saved: { spendUsd: 25, turns: null },
       defaults: DAILY_LIMIT_DEFAULTS,
-      usage: { spendUsd: 1.5, turns: 3 },
+      ledger: { state: 'ok', usage: { spendUsd: 1.5, turns: 3 } },
+      multiplex: false,
     })
+    expect(services.harness.get).not.toHaveBeenCalled()
+    expect(services.harness.list).not.toHaveBeenCalled()
   })
 
   it('never returns another .env value', () => {
     fs.writeFileSync(envPath(), ENV)
-    const text = JSON.stringify(readHarnessDailyLimits('h_test'))
+    const text = JSON.stringify(readDailyLimitsFor(HARNESS))
     expect(text).not.toContain('placeholder-secret')
     expect(text).not.toContain('token-value')
   })
 
-  it('reads a missing ledger as no usage data, not an error', () => {
+  it('tells a missing ledger from a malformed, wrong-schema or unreadable one', () => {
     fs.writeFileSync(envPath(), ENV)
-    expect(readHarnessDailyLimits('h_test')).toMatchObject({ ok: true, usage: null })
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'missing' } })
+    writeLedger('{not json')
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'error' } })
+    writeLedger(JSON.stringify({ day: todayUtc(), turns: '3', spend_usd: 1 }))
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'error' } })
+    writeLedger(`{"day": "${todayUtc()}", "turns": 3.0, "spend_usd": 1}`)
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'error' } })
+    fs.rmSync(ledgerPath())
+    fs.mkdirSync(ledgerPath()) // a directory where the file should be
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'error' } })
   })
 
-  it('reads an unreadable ledger as no usage data, not an error', () => {
+  it('does not parse a ledger past the size cap', () => {
     fs.writeFileSync(envPath(), ENV)
-    fs.mkdirSync(ledgerPath(), { recursive: true }) // a directory where the file should be
-    expect(readHarnessDailyLimits('h_test')).toMatchObject({ ok: true, usage: null })
+    writeLedger(' '.repeat(LEDGER_MAX_BYTES + 1))
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ledger: { state: 'unknown' } })
   })
 
   it('refuses an agent with no .env', () => {
-    expect(readHarnessDailyLimits('h_test')).toMatchObject({ ok: false, status: 404 })
-    expect(applyDailyLimitsToHarness('h_test', { spendUsd: 5 }, { who: 'api' })).toMatchObject({ ok: false, status: 404 })
+    expect(readDailyLimitsFor(HARNESS)).toMatchObject({ ok: false, status: 404 })
+    expect(applyDailyLimitsToHarness(HARNESS, { spendUsd: 5 }, { who: 'api' })).toMatchObject({ ok: false, status: 404 })
     expect(fs.existsSync(envPath())).toBe(false)
   })
 
-  it('refuses an unknown agent', () => {
-    expect(readHarnessDailyLimits('h_nope')).toMatchObject({ ok: false, status: 404 })
-  })
-
   it('writes, audits only the two values, and reads back', () => {
-    fs.writeFileSync(envPath(), ENV)
-    const r = applyDailyLimitsToHarness('h_test', { spendUsd: 40, turns: 500 }, { who: 'api' })
+    fs.writeFileSync(envPath(), ENV, { mode: 0o600 })
+    const r = applyDailyLimitsToHarness(HARNESS, { spendUsd: 40, turns: 500 }, { who: 'api' })
     expect(r).toEqual({ ok: true, unchanged: false, saved: { spendUsd: 40, turns: 500 } })
     const after = fs.readFileSync(envPath(), 'utf-8')
     expect(after).toContain('MODEL_API_KEY=placeholder-secret')
     expect(after).toContain('# trailing comment')
     expect(readDailyLimits(after)).toEqual({ spendUsd: 40, turns: 500 })
+    expect(fs.statSync(envPath()).mode & 0o777).toBe(0o600)
     expect(services.audit.append).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(vi.mocked(services.audit.append).mock.calls)).not.toContain('placeholder-secret')
   })
 
+  it('leaves the .env intact when the write fails', () => {
+    fs.writeFileSync(envPath(), ENV)
+    vi.spyOn(fs, 'writeSync').mockImplementation(() => { throw new Error('no space') })
+    expect(() => applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toThrow()
+    expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
+  })
+
+  it('refuses to write through a symlinked .env', () => {
+    const real = path.join(tmpDir, 'elsewhere.env')
+    fs.writeFileSync(real, ENV)
+    fs.symlinkSync(real, envPath())
+    expect(() => applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })).toThrow(/symlink/)
+    expect(fs.readFileSync(real, 'utf-8')).toBe(ENV)
+  })
+
   it('clears a value back to the default by removing its line', () => {
     fs.writeFileSync(envPath(), ENV)
-    const r = applyDailyLimitsToHarness('h_test', { spendUsd: null }, { who: 'api' })
+    const r = applyDailyLimitsToHarness(HARNESS, { spendUsd: null }, { who: 'api' })
     expect(r).toMatchObject({ ok: true, saved: { spendUsd: null, turns: null } })
     expect(fs.readFileSync(envPath(), 'utf-8')).not.toContain(SPEND_VAR)
   })
@@ -269,7 +340,7 @@ describe('readHarnessDailyLimits / applyDailyLimitsToHarness', () => {
   it('a no-op save does not touch the file or the audit log', () => {
     fs.writeFileSync(envPath(), ENV)
     const mtime = fs.statSync(envPath()).mtimeMs
-    const r = applyDailyLimitsToHarness('h_test', { spendUsd: 25 }, { who: 'api' })
+    const r = applyDailyLimitsToHarness(HARNESS, { spendUsd: 25 }, { who: 'api' })
     expect(r).toMatchObject({ ok: true, unchanged: true })
     expect(fs.statSync(envPath()).mtimeMs).toBe(mtime)
     expect(services.audit.append).not.toHaveBeenCalled()
@@ -277,14 +348,14 @@ describe('readHarnessDailyLimits / applyDailyLimitsToHarness', () => {
 
   it('refuses with 409 when the file changed since the editor loaded it', () => {
     fs.writeFileSync(envPath(), ENV)
-    const r = applyDailyLimitsToHarness('h_test', { spendUsd: 40 }, { who: 'api', expected: { spendUsd: 10 } })
+    const r = applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api', expected: { spendUsd: 10 } })
     expect(r).toMatchObject({ ok: false, status: 409 })
     expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
   })
 
   it('refuses an invalid value before reading anything', () => {
     fs.writeFileSync(envPath(), ENV)
-    expect(applyDailyLimitsToHarness('h_test', { spendUsd: 5000 }, { who: 'api' })).toMatchObject({ ok: false, status: 400 })
+    expect(applyDailyLimitsToHarness(HARNESS, { spendUsd: 5000 }, { who: 'api' })).toMatchObject({ ok: false, status: 400 })
     expect(fs.readFileSync(envPath(), 'utf-8')).toBe(ENV)
   })
 })

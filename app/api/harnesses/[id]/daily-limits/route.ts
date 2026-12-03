@@ -2,8 +2,7 @@ import { NextResponse } from 'next/server'
 import { services } from '@/lib/services'
 import {
   applyDailyLimitsToHarness,
-  readHarnessDailyLimits,
-  readRunningLimits,
+  readDailyLimitsFor,
   type DailyLimitEdits,
   type DailyLimits,
 } from '@/lib/services/daily-limits'
@@ -13,10 +12,12 @@ import { invalidHarnessId, refuseDoorAgent, requireHarness } from '@/lib/harness
  * GET /api/harnesses/:id/daily-limits
  *
  * The agent's daily spend cap and turn ceiling as saved in its .env
- * (`saved`, null = no line, so `defaults` applies), the values the running
- * container enforces (`running`, null when they cannot be read), and today's
- * usage from the throttle ledger (`usage`, null when there is none to read).
- * `{ supported: false }` for a runtime other than Hermes.
+ * (`saved`: a number, null = no line so `defaults` applies, or 'unreadable'
+ * for a hand-edited line), today's usage from the throttle ledger (`ledger`:
+ * ok with usage, missing, error when the throttle cannot read it and so
+ * refuses every message, or unknown), and whether the gateway multiplexes
+ * profiles (`multiplex`). `{ supported: false }` for a runtime other than
+ * Hermes.
  */
 export async function GET(
   _request: Request,
@@ -28,10 +29,9 @@ export async function GET(
   const harness = services.harness.get(id)
   if (!harness) return NextResponse.json({ error: 'Harness not found' }, { status: 404 })
   if (harness.runtime !== 'hermes') return NextResponse.json({ supported: false })
-  const r = readHarnessDailyLimits(id)
+  const r = readDailyLimitsFor(harness)
   if (!r.ok) return NextResponse.json({ error: r.error }, { status: r.status })
-  const running = await readRunningLimits(services.docker, harness.serviceName)
-  return NextResponse.json({ supported: true, saved: r.saved, defaults: r.defaults, running, usage: r.usage })
+  return NextResponse.json({ supported: true, saved: r.saved, defaults: r.defaults, ledger: r.ledger, multiplex: r.multiplex })
 }
 
 /**
@@ -40,8 +40,12 @@ export async function GET(
  * Body: `{ values: { spendUsd?: number | null, turns?: number | null }, expected?: { … } }`.
  * A number sets the line in the agent's .env; null removes it so the default
  * applies. `expected` is what the editor last read; when the .env differs the
- * write is refused with 409. Does not restart the agent: compose reads the
- * .env when the container is created, so the caller recreates it to apply.
+ * write is refused with 409.
+ *
+ * Does not restart the agent. A single-profile gateway reloads the .env at
+ * the start of each agent turn, so a new value applies from the next turn.
+ * A removed line keeps its old value in the running agent until the container
+ * is recreated, and a multiplexing gateway reads the limits only at start.
  */
 export async function PUT(
   request: Request,
@@ -59,10 +63,10 @@ export async function PUT(
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
-  if (!body || typeof body.values !== 'object' || body.values === null) {
+  if (!body || typeof body.values !== 'object' || body.values === null || Array.isArray(body.values)) {
     return NextResponse.json({ error: 'Body must include values' }, { status: 400 })
   }
-  const r = applyDailyLimitsToHarness(id, body.values, { who: 'api', expected: body.expected })
+  const r = applyDailyLimitsToHarness(harness, body.values, { who: 'api', expected: body.expected })
   if (!r.ok) return NextResponse.json({ error: r.error }, { status: r.status })
   return NextResponse.json({ success: true, unchanged: r.unchanged, saved: r.saved })
 }
