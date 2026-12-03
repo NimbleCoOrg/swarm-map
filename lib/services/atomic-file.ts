@@ -38,10 +38,11 @@ export function writeFileAtomic(target: string, content: string, opts: { mode?: 
         try {
           fs.chownSync(tmp, existing.uid, existing.gid)
         } catch (err) {
-          // Only root can give a file away. A non-root process goes ahead:
-          // the new copy keeps the original's mode and is owned by this
-          // process, which is logged.
+          // Only root can give a file away. A non-root process goes ahead,
+          // logged, only when the old owner can still read the new copy
+          // through its group or world bits; otherwise the write is refused.
           if ((err as NodeJS.ErrnoException).code !== 'EPERM' || process.getuid?.() === 0) throw err
+          if ((mode & 0o044) === 0) throw err
           console.warn(`[atomic-file] could not keep the owner of ${path.basename(target)}; the new file is owned by this process`)
         }
       }

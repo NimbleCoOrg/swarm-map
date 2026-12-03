@@ -136,6 +136,14 @@ describe('DailyLimitsCard', () => {
     expect(screen.getByText('Restart to apply')).toBeTruthy()
   })
 
+  it('never renders a reason it does not know', async () => {
+    getBody.restartPending = ['reboot' as never]
+    render(<DailyLimitsCard harnessId="h_x" />)
+    expect(await screen.findByText('Daily limits')).toBeTruthy()
+    expect(screen.queryByText(/undefined/)).toBeNull()
+    expect(screen.queryByText('Restart to apply')).toBeNull()
+  })
+
   it.each(['cleared', 'multiplex', 'paused'] as const)('after a save the server marks %s, shows why and offers a restart', async (reason) => {
     pendingAfterSave = [reason]
     await saveSpend(reason === 'cleared' ? '' : '25')

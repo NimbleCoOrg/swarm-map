@@ -14,7 +14,7 @@ vi.mock('@/lib/services', () => ({
   services: {
     harness: { get: vi.fn((id: string) => AGENTS[id]), list: vi.fn(() => Object.values(AGENTS)), restart: vi.fn() },
     audit: { append: vi.fn() },
-    docker: { execInContainer: vi.fn() },
+    docker: { execInContainer: vi.fn(), containerTimes: vi.fn(() => ({})) },
   },
 }))
 vi.mock('@/lib/services/harness', async () => {

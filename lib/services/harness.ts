@@ -11,7 +11,6 @@ import { installPackToDir, type PackInstallResult } from './pack-install'
 import type { ConfigService } from './config'
 import { getCostToday, getInvocationsToday } from './usage'
 import { markRestarting, isRestarting, clearRestarting } from './restart-tracker'
-import { clearRestartPendingOnRestart } from './restart-pending'
 import { detectAgentActivity, type AgentActivity } from './agent-activity'
 import { installBaselineTemplates, provisionBasePackage } from './templates'
 import { defaultEnabledPlugins, type InstallResult } from './artifacts-manifest'
@@ -1540,7 +1539,6 @@ export class HarnessService {
       })
       throw err
     }
-    clearRestartPendingOnRestart(this.storage, id, mode)
     this.audit.append({
       who: 'admin',
       what: `restart:${mode}`,
@@ -2551,7 +2549,6 @@ If this is your very first startup ever, introduce yourself briefly in your home
             continue
           }
           this.docker.restart(harness.composeFile, harness.serviceName, 'quick')
-          clearRestartPendingOnRestart(this.storage, harness.id, 'quick')
           restarted.push(harness.id)
           this.audit.append({
             who: 'admin',

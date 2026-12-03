@@ -94,7 +94,7 @@ export function DailyLimitsCard({ harnessId }: Props) {
     turns: effective(loaded.saved.turns, loaded.defaults.turns),
   }
   const usage = loaded.ledger.state === 'ok' ? loaded.ledger.usage : null
-  const pending = loaded.restartPending ?? []
+  const pending = (loaded.restartPending ?? []).filter((r) => Object.hasOwn(PENDING_TEXT, r))
 
   const fieldEdits = {
     spendUsd: fieldEdit(draft.spendUsd, loaded.saved.spendUsd),

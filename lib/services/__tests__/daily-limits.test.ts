@@ -23,6 +23,7 @@ vi.mock('@/lib/services', () => ({
   services: {
     harness: { get: vi.fn(), list: vi.fn() },
     audit: { append: vi.fn() },
+    docker: { containerTimes: vi.fn(() => ({})) },
   },
 }))
 
@@ -370,7 +371,7 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
   })
 
   describe('restart pending', () => {
-    const pending = () => readRestartPending(new Storage(DATA_DIR), HARNESS.id)
+    const pending = () => readRestartPending(new Storage(DATA_DIR), HARNESS.id, null)
 
     it('marks nothing when a set value applies on the next turn', () => {
       fs.writeFileSync(envPath(), ENV)
@@ -411,6 +412,46 @@ describe('readDailyLimitsFor / applyDailyLimitsToHarness', () => {
       writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 26 }))
       applyDailyLimitsToHarness(HARNESS, { spendUsd: 25 }, { who: 'api' })
       expect(pending()).toEqual([])
+    })
+
+    it('marks an agent paused at its turn ceiling', () => {
+      fs.writeFileSync(envPath(), ENV + TURNS_VAR + '=18\n')
+      writeLedger(JSON.stringify({ day: todayUtc(), turns: 18, spend_usd: 7.125 }))
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual(['paused'])
+    })
+
+    it('does not mark paused from saved-before limits while an earlier marker is still pending', () => {
+      fs.writeFileSync(envPath(), ENV)
+      markRestartPending(new Storage(DATA_DIR), HARNESS.id, ['multiplex'])
+      writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 26 }))
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual(['multiplex'])
+    })
+
+    it('does not mark paused when a saved limit is unreadable', () => {
+      // Hermes reads 40.5 as its default, which this page cannot know for sure.
+      fs.writeFileSync(envPath(), ENV + TURNS_VAR + '=40.5\n')
+      writeLedger(JSON.stringify({ day: todayUtc(), turns: 3, spend_usd: 26 }))
+      applyDailyLimitsToHarness(HARNESS, { spendUsd: 40 }, { who: 'api' })
+      expect(pending()).toEqual([])
+    })
+
+    it('resolves from the container times docker reports', () => {
+      fs.writeFileSync(envPath(), ENV)
+      markRestartPending(new Storage(DATA_DIR), HARNESS.id, ['cleared'])
+      const later = new Date(Date.now() + 60_000).toISOString()
+      vi.mocked(services.docker.containerTimes).mockReturnValueOnce({ [HARNESS.serviceName]: { startedAt: later, createdAt: '2000-01-01T00:00:00Z' } })
+      expect(readDailyLimitsFor(HARNESS)).toMatchObject({ restartPending: ['cleared'] })
+      vi.mocked(services.docker.containerTimes).mockReturnValueOnce({ [HARNESS.serviceName]: { startedAt: later, createdAt: later } })
+      expect(readDailyLimitsFor(HARNESS)).toMatchObject({ restartPending: [] })
+    })
+
+    it('asks docker nothing when no marker is stored', () => {
+      fs.writeFileSync(envPath(), ENV)
+      vi.mocked(services.docker.containerTimes).mockClear()
+      readDailyLimitsFor(HARNESS)
+      expect(services.docker.containerTimes).not.toHaveBeenCalled()
     })
 
     it('reads a marker set elsewhere', () => {

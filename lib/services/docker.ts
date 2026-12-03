@@ -614,6 +614,30 @@ export class DockerService {
   }
 
   /**
+   * Start and create times of several containers in one `docker inspect`.
+   * A container that does not exist is left out; docker still prints the rest.
+   */
+  containerTimes(names: string[]): Record<string, { startedAt: string; createdAt: string }> {
+    if (names.length === 0) return {}
+    let out = ''
+    try {
+      out = execFileSync(
+        'docker',
+        ['inspect', '--format', '{{.Name}}|{{.State.StartedAt}}|{{.Created}}', '--', ...names],
+        { stdio: 'pipe', timeout: 5000 },
+      ).toString()
+    } catch (err) {
+      out = (err as { stdout?: Buffer | string }).stdout?.toString() ?? ''
+    }
+    const times: Record<string, { startedAt: string; createdAt: string }> = {}
+    for (const line of out.split('\n')) {
+      const [name, startedAt, createdAt] = line.trim().split('|')
+      if (name && createdAt !== undefined) times[name.replace(/^\//, '')] = { startedAt, createdAt }
+    }
+    return times
+  }
+
+  /**
    * Run a command inside a running container (docker exec) and return stdout.
    *
    * ASYNC on purpose: the callers are the DB snapshot exporter and the

@@ -9,7 +9,10 @@ import type { Harness } from '@/lib/types'
 import { Storage } from '@/lib/services/storage'
 import { DATA_DIR } from '@/lib/services/data-dir'
 import { parseDotenv } from '@/lib/services/shared-vpn'
-import { markRestartPending, readRestartPending, type RestartPendingReason } from '@/lib/services/restart-pending'
+import {
+  hasRestartMarker, markRestartPending, parseContainerTimes, readRestartPending,
+  type ContainerTimes, type RestartPendingReason,
+} from '@/lib/services/restart-pending'
 
 /**
  * Daily limits: the per-agent spend cap and turn ceiling that the Hermes
@@ -246,8 +249,29 @@ function atLimit(ledger: LedgerRead, limits: DailyLimits): boolean {
   return (spend !== null && ledger.usage.spendUsd >= spend) || (turns !== null && ledger.usage.turns >= turns)
 }
 
-/** The daily limits of a harness already in hand. Reads files only. */
-export function readDailyLimitsFor(harness: HarnessRef): DailyLimitsRead | Fail {
+/**
+ * Start and create times of the agents that carry a restart marker, which
+ * resolve it. One docker call for all of them, none when no agent has one.
+ * Never throws: unknown times leave the marker pending.
+ */
+export function restartTimes(harnesses: HarnessRef[]): Record<string, ContainerTimes> {
+  const storage = stateStorage()
+  const marked = harnesses.filter((h): h is HarnessRef & { serviceName: string } => !!h.serviceName && hasRestartMarker(storage, h.id))
+  if (marked.length === 0) return {}
+  try {
+    const raw = services.docker.containerTimes(marked.map((h) => h.serviceName))
+    return Object.fromEntries(marked.map((h) => [h.id, parseContainerTimes(raw[h.serviceName])]))
+  } catch (err) {
+    console.warn('[daily-limits] could not read container times:', err instanceof Error ? err.message : err)
+    return {}
+  }
+}
+
+/** The daily limits of a harness already in hand. Reads files, and asks docker only when a marker is stored. */
+export function readDailyLimitsFor(
+  harness: HarnessRef,
+  times: ContainerTimes = restartTimes([harness])[harness.id] ?? null,
+): DailyLimitsRead | Fail {
   const dataDir = tuningDataDir(harness)
   let env: string
   try {
@@ -261,7 +285,7 @@ export function readDailyLimitsFor(harness: HarnessRef): DailyLimitsRead | Fail 
     defaults: DAILY_LIMIT_DEFAULTS,
     ledger: readLedger(dataDir),
     multiplex: readMultiplex(env, readConfigYaml(dataDir)),
-    restartPending: readRestartPending(stateStorage(), harness.id),
+    restartPending: readRestartPending(stateStorage(), harness.id, times),
   }
 }
 
@@ -296,8 +320,12 @@ export function applyDailyLimitsToHarness(
   if (next === content) return { ok: true, unchanged: true, saved: before }
 
   // Read before the write: whether the agent is paused at the limits it runs
-  // with now, and so will not reload its .env until it restarts.
-  const paused = atLimit(readLedger(dataDir), before)
+  // with now, and so will not reload its .env until it restarts. Skipped when
+  // an earlier change still waits on a restart (the running limits may not be
+  // the saved ones) or a saved value is unreadable (its running value is unknown).
+  const stillPending = readRestartPending(stateStorage(), harness.id, restartTimes([harness])[harness.id] ?? null).length > 0
+  const unknown = before.spendUsd === 'unreadable' || before.turns === 'unreadable'
+  const paused = !stillPending && !unknown && atLimit(readLedger(dataDir), before)
   try {
     writeFileAtomic(envPath, next)
   } catch (err) {

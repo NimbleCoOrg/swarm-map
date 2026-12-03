@@ -21,7 +21,7 @@ vi.mock('@/lib/services', () => ({
       list: () => { discovery.runs++; return AGENTS },
       get: (id: string) => { discovery.runs++; return AGENTS.find((a) => a.id === id) },
     },
-    docker: { execInContainer: vi.fn() },
+    docker: { execInContainer: vi.fn(), containerTimes: vi.fn(() => ({})) },
   },
 }))
 vi.mock('@/lib/services/harness', async () => {
@@ -96,5 +96,25 @@ describe('GET /api/fleet/daily-limits', () => {
     markRestartPending(new Storage(DATA_DIR), 'h_a', ['paused'])
     const body = await (await GET()).json()
     expect(body.agents[0]).toMatchObject({ id: 'h_a', capHit: false, restartPending: ['paused'] })
+  })
+
+  it('resolves markers from one docker call for all marked agents, and none without markers', async () => {
+    agentDir('hermes-a', 'X=1\n')
+    agentDir('hermes-b', 'X=1\n')
+    agentDir('hermes-c', 'X=1\n')
+    const times = vi.mocked(services.docker.containerTimes)
+    times.mockClear()
+    await GET()
+    expect(times).not.toHaveBeenCalled()
+
+    markRestartPending(new Storage(DATA_DIR), 'h_a', ['paused'])
+    markRestartPending(new Storage(DATA_DIR), 'h_b', ['cleared'])
+    const later = new Date(Date.now() + 60_000).toISOString()
+    times.mockReturnValueOnce({ 'hermes-a': { startedAt: later, createdAt: later } })
+    const body = await (await GET()).json()
+    expect(times).toHaveBeenCalledTimes(1)
+    expect(times).toHaveBeenCalledWith(['hermes-a', 'hermes-b'])
+    expect(body.agents.map((a: { restartPending: string[] }) => a.restartPending)).toEqual([[], ['cleared'], []])
+    expect(discovery.runs).toBe(2)
   })
 })
