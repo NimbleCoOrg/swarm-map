@@ -217,6 +217,20 @@ describe('DockerService', () => {
     })
   })
 
+  it('containerTimes reads start and create times for several containers in one call', () => {
+    const err = Object.assign(new Error('Error: No such object: gone'), {
+      stdout: Buffer.from('/a|2030-01-15T12:00:00Z|2030-01-15T11:00:00Z\n/b|0001-01-01T00:00:00Z|2030-01-15T10:00:00Z\n'),
+    })
+    mockExecFileSync.mockImplementation(() => { throw err })
+    expect(docker.containerTimes(['a', 'b', 'gone'])).toEqual({
+      a: { startedAt: '2030-01-15T12:00:00Z', createdAt: '2030-01-15T11:00:00Z' },
+      b: { startedAt: '0001-01-01T00:00:00Z', createdAt: '2030-01-15T10:00:00Z' },
+    })
+    expect(mockExecFileSync).toHaveBeenCalledTimes(1)
+    expect(docker.containerTimes([])).toEqual({})
+    expect(mockExecFileSync).toHaveBeenCalledTimes(1)
+  })
+
   it('restarts a service in quick mode (fire-and-forget via spawn)', () => {
     docker.restart('/path/compose.yml', 'audrey', 'quick')
     expect(mockExecFileSync).not.toHaveBeenCalled()

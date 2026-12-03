@@ -58,7 +58,8 @@ The [Getting Started guide](docs/getting-started.md) walks through a first agent
 - **Memory scope.** Per-channel or global, per agent.
 - **Fleet view.** Health, CPU, memory, cost and session counts. Start, stop, restart, rebuild or purge a container.
 - **Keys.** Stored encrypted at rest (AES-256-GCM) with a key kept on the machine.
-- **Budgets.** A monthly budget per key, shown against spend. Hermes agents are not throttled when it runs out. Door agents are.
+- **Daily limits.** A daily spend cap and turn ceiling per Hermes agent, on its Settings tab, with today's usage. When either is reached the agent stops answering until midnight UTC. The fleet table shows each agent's spend against its cap, and flags an agent that hit a limit or whose usage ledger is unreadable (the agent then refuses every message). The agent picks up a new value during its next turn. Clearing a value, an agent that serves several profiles, or an agent paused at its limit needs a restart; Swarm Map records that and flags it on the card and in the fleet table until the container has restarted (recreated, for a cleared value) since the change. A paused agent's flag also ends at midnight UTC.
+- **Budgets.** A monthly budget per key, shown against spend. It is a label only: Hermes agents are held by their daily limits instead. Door agents stop at their budget.
 - **Audit log.** Who changed what, and when.
 - **Base package.** Plugins, skills and hooks installed into each agent, with a drift report and an add-only sync.
 
@@ -119,6 +120,9 @@ Calls need the `hsm_session` cookie from `POST /api/auth/login` with `{ "token":
 | `POST` | `/api/harnesses/:id/start` | Start |
 | `POST` | `/api/harnesses/restart-running` | Quick-restart every running agent. Agents that are mid-task are left running and listed in `skipped`, unless the body is `{ force: true }` |
 | `GET` | `/api/harnesses/:id/logs` | Logs (`?lines=100`) |
+| `GET` | `/api/harnesses/:id/daily-limits` | Daily spend cap and turn ceiling as saved (`null` = default, `'unreadable'` = a hand-edited line), today's usage ledger state, whether the gateway multiplexes profiles, and `restartPending` (why a saved change still waits on a restart) |
+| `PUT` | `/api/harnesses/:id/daily-limits` | Set them (`{ values: { spendUsd?, turns? }, expected? }`, `null` clears a value). Does not restart. The agent picks up a set value during its next turn; a cleared value, or a multiplexing gateway, needs a recreate |
+| `GET` | `/api/fleet/daily-limits` | Each Hermes agent's caps, today's usage, whether it hit a limit today, and whether its ledger is unreadable |
 | `GET` | `/api/harnesses/:id/models` | Model cascade: `chain` (primary first, then the `fallback_providers` rows), `primaryEntry`, `primaryDuplicatedAsRow0`, raw `fallbackProviders` |
 | `PUT` | `/api/harnesses/:id/models` | Update the cascade (`{ chain: [...], expected_chain?: [...] }`, `chain[0]` is the primary). `{ cascade: [...] }` is still accepted. `{ fallback_providers: [...] }` rewrites the fallback rows only and answers 409 on a file with no primary |
 | `POST` | `/api/harnesses/:id/duplicate` | Copy an agent's config (`{ name }`) |

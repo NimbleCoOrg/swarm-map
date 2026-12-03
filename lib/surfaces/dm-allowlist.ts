@@ -45,14 +45,30 @@ export function validIdentities(platform: string, ids: readonly string[]): strin
 }
 
 /**
+ * True for a line that sets `key` in any form an env loader accepts:
+ * `KEY=`, `export KEY=`, indented, or with spaces before the `=`.
+ */
+export function isAnyEnvLineFor(line: string, key: string): boolean {
+  return new RegExp(`^\\s*(?:export\\s+)?${key.replace(/[^A-Za-z0-9_]/g, '')}\\s*=`).test(line)
+}
+
+/**
  * Set a key in .env text. Replaces every existing line for it (compose's
  * last-wins would otherwise keep a stale one) or appends. Other lines are kept.
+ *
+ * With `anyForm`, lines in every form isAnyEnvLineFor matches count as the
+ * key's lines, and an append keeps the rest of the file byte for byte and
+ * uses the file's own line ending.
  */
-export function setEnvLine(env: string, key: string, value: string): string {
+export function setEnvLine(env: string, key: string, value: string, opts: { anyForm?: boolean } = {}): string {
   if (/[\r\n]/.test(value)) throw new Error(`${key} must not contain newline characters`)
   const lines = env.split('\n')
-  const isKey = (l: string) => l.startsWith(`${key}=`)
-  if (!lines.some(isKey)) return env.trimEnd() + (env.trim() ? '\n' : '') + `${key}=${value}\n`
+  const isKey = opts.anyForm ? (l: string) => isAnyEnvLineFor(l, key) : (l: string) => l.startsWith(`${key}=`)
+  if (!lines.some(isKey)) {
+    if (!opts.anyForm) return env.trimEnd() + (env.trim() ? '\n' : '') + `${key}=${value}\n`
+    const eol = env.includes('\r\n') ? '\r\n' : '\n'
+    return (env === '' || env.endsWith('\n') ? env : env + eol) + `${key}=${value}${eol}`
+  }
   const out: string[] = []
   let placed = false
   for (const raw of lines) {
@@ -64,6 +80,16 @@ export function setEnvLine(env: string, key: string, value: string): string {
     }
   }
   return out.join('\n')
+}
+
+/**
+ * Remove every line for a key from .env text, in every form isAnyEnvLineFor
+ * matches. Other lines are kept as they are.
+ */
+export function unsetEnvLine(env: string, key: string): string {
+  const lines = env.split('\n')
+  const isKey = (l: string) => isAnyEnvLineFor(l, key)
+  return lines.some(isKey) ? lines.filter((l) => !isKey(l)).join('\n') : env
 }
 
 export type DmListChange =

@@ -59,6 +59,58 @@ function confirmCopy(action: PendingAction): { title: string; description: strin
   }
 }
 
+type FleetDailyLimits = {
+  agents: Array<{
+    id: string
+    // null when the saved line is one the page does not interpret.
+    capUsd: number | null
+    turnCeiling: number | null
+    usage: { spendUsd: number; turns: number } | null
+    capHit: boolean
+    ledgerError: boolean
+    // Why a saved change still waits on a restart (paused, cleared, multiplex).
+    restartPending?: string[]
+  }>
+}
+
+// Under an agent's cost: today's throttle spend against its daily cap, or a
+// red note when it is not answering until midnight UTC (a limit hit, or a
+// raised limit it has not picked up yet) or at all (a ledger the throttle
+// cannot read), plus an orange note while a limits change waits on a
+// restart. Nothing when there is no usage and nothing pending.
+function DailyCapLine({ limits }: { limits?: FleetDailyLimits['agents'][number] }) {
+  if (limits?.ledgerError) {
+    return (
+      <div className="text-xs text-destructive" title="The usage ledger is unreadable: the agent refuses all messages until it is repaired or removed.">
+        blocked: ledger unreadable
+      </div>
+    )
+  }
+  const pending = limits?.restartPending ?? []
+  if (pending.includes('paused')) {
+    return (
+      <div className="text-xs text-destructive" title="It was paused at its limit when the limits changed and picks up the new ones when it restarts.">
+        daily limit hit: restart to apply
+      </div>
+    )
+  }
+  const pendingNote = pending.length > 0
+    ? <div className="text-xs text-orange-500" title="A daily limits change waits on a restart.">restart pending</div>
+    : null
+  if (!limits?.usage) return pendingNote
+  if (limits.capHit) {
+    return <><div className="text-xs text-destructive">daily limit hit</div>{pendingNote}</>
+  }
+  return (
+    <>
+      <div className="text-xs text-muted-foreground" title="Today's spend against the daily cap">
+        ${limits.usage.spendUsd.toFixed(2)}{limits.capUsd === null ? '' : ` / $${limits.capUsd.toFixed(2)} cap`}
+      </div>
+      {pendingNote}
+    </>
+  )
+}
+
 type FleetDbHealth = {
   harnesses: Array<{
     harnessId: string
@@ -80,6 +132,9 @@ export default function HarnessesPage() {
   // keep it visible until a human rebuilds.
   const { data: drift } = useApi<FleetDrift>('/api/fleet/drift', 60000)
   const driftById = new Map((drift?.agents ?? []).map((a) => [a.harnessId, a]))
+  // Today's spend against each Hermes agent's daily cap, from its throttle ledger.
+  const { data: dailyLimits } = useApi<FleetDailyLimits>('/api/fleet/daily-limits', 60000)
+  const limitsById = new Map((dailyLimits?.agents ?? []).map((a) => [a.id, a]))
 
   // Door agents are not restarted by "Restart all running": that route drives Hermes agents only.
   const running = harnesses?.filter((h) => h.status === 'running' && !isDoorRuntime(h.runtime)) ?? []
@@ -344,7 +399,10 @@ export default function HarnessesPage() {
                   </td>
                   <td className="px-4 py-3 text-muted-foreground">{h.models?.[0] ?? '—'}</td>
                   {/* null cost/invocations = unknown (migrated, snapshot pending) — '—', never $0 */}
-                  <td className="px-4 py-3 text-right">{h.costToday == null ? '—' : `$${h.costToday.toFixed(2)}`}</td>
+                  <td className="px-4 py-3 text-right">
+                    {h.costToday == null ? '—' : `$${h.costToday.toFixed(2)}`}
+                    <DailyCapLine limits={limitsById.get(h.id)} />
+                  </td>
                   <td className="px-4 py-3 text-right">{h.invocations ?? '—'}</td>
                   <td className="px-4 py-3 text-right">
                     {isDoorRuntime(h.runtime) ? (
